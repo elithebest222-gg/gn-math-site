@@ -1,0 +1,34 @@
+{
+	"binaryType": "WebClientApp",
+	"version": "0.748.0.7481526",
+	"clientVersionUpload": "version-1ef59424f70d4932",
+	"mode": "local",
+	"cdnBase": "https://setup.rbxcdn.com/webclient/version-1ef59424f70d4932-RobloxWebClient/",
+	"wasmSize": 102268042,
+	"wasmParts": [
+		{
+			"name": "WebClient.wasm.0",
+			"size": 33554432
+		},
+		{
+			"name": "WebClient.wasm.1",
+			"size": 33554432
+		},
+		{
+			"name": "WebClient.wasm.2",
+			"size": 33554432
+		},
+		{
+			"name": "WebClient.wasm.3",
+			"size": 1604746
+		}
+	],
+	"flags": {
+		"WebClientApp": "flags/WebClientApp.json",
+		"WindowsWebClientApp": "flags/WebClientApp.json",
+		"MacWebClientApp": "flags/WebClientApp.json",
+		"AndroidWebClientApp": "flags/WebClientApp.json",
+		"iOSWebClientApp": "flags/WebClientApp.json"
+	},
+	"builtAt": "2026-11-29T16:40:59.546Z"
+}

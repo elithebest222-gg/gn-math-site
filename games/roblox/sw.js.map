@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["../src/sw.js"],
+  "sourcesContent": ["// Service worker for the app root. It only routes the sign-in browser's proxied frames\n// (Scramjet, under ~/sj/) to their controller; the player has its own worker in player/.\nimportScripts(\"controller/controller.sw.js\");\n\nself.addEventListener(\"fetch\", (event) => {\n\tif ($scramjetController.shouldRoute(event)) event.respondWith($scramjetController.route(event));\n});\n"],
+  "mappings": "MAEA,cAAc,6BAA6B,EAE3C,KAAK,iBAAiB,QAAUA,GAAU,CACrC,oBAAoB,YAAYA,CAAK,GAAGA,EAAM,YAAY,oBAAoB,MAAMA,CAAK,CAAC,CAC/F,CAAC",
+  "names": ["event"]
+}
