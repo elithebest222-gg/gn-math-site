@@ -1,0 +1,1933 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GTA V Browser From GN-MATH / Elijah Whisler</title>
+<!-- The engine needs SharedArrayBuffer, which needs cross-origin isolation (the COOP/COEP headers). GitHub Pages cannot send those headers, so this service worker adds
+     them to every response of the site. On the first visit it installs itself and reloads the page once. -->
+<script src="coi-serviceworker.js"></script>
+<style>
+	html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 12px monospace; overflow: hidden; }
+	#canvas { display: block; position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; background: #000; }
+	/* title screen: the game's loading screen (LOADINGSCREEN_STARTUP) on its 1280x720 stage, scaled to the window; see the script below. Its art, logo, spinner and font
+	   come from the player's folder (blob URLs, set when the folder has been read). */
+	#loading { position: fixed; inset: 0; background: #000; overflow: hidden; transition: opacity .8s; z-index: 5; }
+	#loading.done { opacity: 0; pointer-events: none; }
+	#ls-stage { position: absolute; left: 0; top: 0; width: 1280px; height: 720px; transform-origin: 0 0; overflow: hidden; font: 12px Chalet, sans-serif; color: #fff; }
+	#ls-screens { position: absolute; inset: 0; }
+	.ls-screen { position: absolute; inset: 0; }
+	/* one camera per layer, so layers composite in display-list order like Scaleform (no depth test): 640 / tan(55 deg / 2) = 1229, Scaleform's default 3D camera
+	   at the stage centre (moved against the screen's slide, see the script) */
+	.ls-cam { position: absolute; inset: 0; perspective: 1229px; perspective-origin: 640px 360px; }
+	.ls-layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; background-size: 100% 100%; }
+	#ls-logo { position: absolute; left: 95px; top: 492.5px; width: 186px; height: 186px; }
+	#ls-logo:not([src]) { display: none; }
+	#ls-bars { position: absolute; right: 96px; top: 642px; display: flex; gap: 3px; }
+	.ls-bar { height: 24px; padding: 0 6px; display: flex; align-items: center; background: rgba(0, 0, 0, .706); border-radius: 2.4px; white-space: nowrap; }
+	#modes { gap: 8px; }
+	#modes button { display: flex; align-items: center; height: 24px; padding: 0; border: 0; background: none; color: #fff; font: 12px Chalet, sans-serif; cursor: pointer; }
+	#modes button:disabled { cursor: default; }
+	#modes button[hidden] { display: none; }
+	#modes.ask button:not(:disabled) .ls-key { animation: ls-ask 1.2s ease-in-out infinite; }
+	@keyframes ls-ask { 50% { opacity: .35; } }
+	.ls-key { margin-left: 4px; min-width: 12px; height: 15px; padding: 0 4px; line-height: 16px; border-radius: 2px; background: #fff; color: #000; font-size: 10px; text-transform: uppercase; }
+	.ls-spin { flex: none; width: 22px; height: 22px; margin-left: 2px; box-sizing: border-box; background: var(--ls-spinner) center / 24px 24px no-repeat; animation: ls-spin 2s steps(60) infinite; }
+	.no-spinner-art .ls-spin { border: 2px solid rgba(255, 255, 255, .25); border-top-color: #fff; border-radius: 50%; animation-timing-function: linear; }		/* the folder has no spinner.png */
+	@keyframes ls-spin { from { transform: rotate(0deg) scaleX(-1); } to { transform: rotate(-360deg) scaleX(-1); } }
+	#label { text-shadow: .85px .85px 1px rgba(0, 0, 0, .45); }
+	#pct { margin-left: 15px; font-variant-numeric: tabular-nums; }
+	/* kept for now: the port's progress bar along the bottom edge, the newest log line centred above it and the data read above that */
+	#ls-log { position: absolute; left: 8px; right: 8px; bottom: 6px; display: flex; flex-direction: column; align-items: center; font: 10px/1.35 Consolas, monospace; color: rgba(190, 190, 190, .75); text-shadow: 0 0 2px #000, 1px 1px 1px #000; white-space: pre; pointer-events: none; }
+	#console { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+	#data { color: #6a9; }
+	#bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255, 255, 255, .08); }
+	#fill { height: 100%; width: 0; background: #7cc576; }
+	#hud { position: fixed; left: 8px; bottom: 8px; max-width: 60vw; white-space: pre-wrap; opacity: .8; pointer-events: none; z-index: 6; text-shadow: 0 0 3px #000, 1px 1px 1px #000; }		/* above the loading screen: errors there are seen */
+	#diag { position: fixed; right: 8px; top: 6px; max-width: 48vw; font: 11px/1.35 Consolas, monospace; color: #fc6; text-shadow: 0 0 3px #000, 1px 1px 1px #000; white-space: pre-wrap; text-align: right; pointer-events: none; z-index: 11; transition: opacity 1s; }
+	#diag.gone { opacity: 0; }
+	#diag-actions { position: fixed; right: 8px; top: 52px; display: flex; gap: 6px; z-index: 12; }
+	#diag-actions[hidden] { display: none; }
+	#diag-actions button, #diag-actions a { font: 12px/1 system-ui, sans-serif; padding: 6px 10px; border-radius: 4px; border: 1px solid #fc6; background: rgba(0, 0, 0, .75); color: #fc6; cursor: pointer; text-decoration: none; }
+	#toast { position: fixed; right: 16px; bottom: 16px; padding: 6px 12px; border-radius: 4px; background: rgba(0, 0, 0, .72); color: #fff; font: 13px system-ui, sans-serif; opacity: 0; transition: opacity .4s; pointer-events: none; z-index: 12; }
+	#toast.on { opacity: 1; }
+	#fps { position: fixed; left: 8px; top: 6px; display: none; color: #0f0; font: bold 18px/1.2 Consolas, monospace; font-variant-numeric: tabular-nums; text-shadow: 1px 1px 2px #000, 0 0 3px #000; pointer-events: none; z-index: 10; white-space: pre; }
+	#fps small { display: block; font: 12px/1.35 Consolas, monospace; color: #cfc; }
+
+	/* setup screen: the player brings their own game folder (nothing of the game is hosted here) */
+	#setup { position: fixed; inset: 0; z-index: 20; overflow: auto; box-sizing: border-box; padding: 6vh 16px 32px; display: flex; justify-content: center; align-items: flex-start;
+		background: radial-gradient(ellipse at 50% 0%, #1a2027 0%, #0b0d10 55%, #050607 100%); color: #d7dbe0; font: 15px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+	#setup .card { width: 100%; max-width: 640px; box-sizing: border-box; background: linear-gradient(180deg, rgba(26, 31, 38, .96), rgba(17, 20, 25, .96)); border: 1px solid #2a3038; border-top: 3px solid #7cc576; border-radius: 14px; padding: 28px 28px 22px; box-shadow: 0 24px 70px rgba(0, 0, 0, .6); }
+	#setup.dragging .card { outline: 2px dashed #7cc576; outline-offset: 8px; }
+	#setup h1 { margin: 0 0 8px; font-size: 30px; line-height: 1.15; color: #fff; letter-spacing: -.01em; }
+	#setup .brand { margin: 0 0 4px; font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; background: linear-gradient(90deg, #7cc576, #f2b84b); -webkit-background-clip: text; background-clip: text; color: transparent; }
+	#setup h2 { margin: 22px 0 8px; font-size: 13px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #8a939c; }
+	#setup p { margin: 0; }
+	#setup .lead { color: #aeb6bf; }
+	#setup code { font: 13px ui-monospace, Consolas, monospace; background: #0d1014; border: 1px solid #262c33; border-radius: 4px; padding: 0 5px; color: #e8e8e8; overflow-wrap: anywhere; }
+	#setup ul { list-style: none; margin: 0; padding: 0; }
+	#setup li { position: relative; padding: 3px 0 3px 26px; overflow-wrap: anywhere; }
+	#setup li::before { position: absolute; left: 0; top: 3px; width: 18px; text-align: center; font-weight: 700; }
+	#setup li.ok::before { content: '\2713'; color: #7cc576; }
+	#setup li.bad::before { content: '\2715'; color: #ff6b6b; }
+	#setup li.warn::before { content: '!'; color: #f2b84b; }
+	#setup li.wait::before { content: '\2026'; color: #8fb6ff; }
+	#setup li.info::before { content: '\2022'; color: #6d767f; }
+	#setup li.bad { color: #ffb3b3; }
+	#setup li.warn { color: #f5d79a; }
+	#setup li .why { display: block; color: #8a939c; font-size: 13px; }
+	#save-check { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, .6); display: flex; align-items: center; justify-content: center; padding: 16px; }
+	#save-check[hidden] { display: none; }
+	#save-check .box { background: #161a1f; border: 1px solid #3a424c; border-radius: 12px; padding: 20px 22px; max-width: 520px; width: 100%; color: #e6e9ec; font: 14px/1.45 system-ui, sans-serif; }
+	#save-check h3 { margin: 0 0 10px; font-size: 18px; }
+	#save-check ul { margin: 0 0 12px; padding-left: 0; list-style: none; }
+	#save-check li { margin: 6px 0; }
+	#save-check .ok { color: #7cc576; } #save-check .bad { color: #f07a6a; } #save-check .note { color: #8a939c; font-size: 13px; }
+	#save-check li button.del { padding: 4px 10px; margin-left: 8px; background: #3a1d1d; border-color: #f07a6a; color: #f9c9c0; font-size: 13px; }
+	#save-check button { font: inherit; font-weight: 600; border-radius: 8px; padding: 9px 18px; cursor: pointer; border: 1px solid #7cc576; background: #7cc576; color: #0b1a0a; }
+	#setup .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+	#setup button { font: inherit; font-weight: 600; border-radius: 8px; padding: 10px 18px; cursor: pointer; border: 1px solid #3a424c; background: #1d2228; color: #e6e9ec; }
+	#setup button:hover:not(:disabled) { border-color: #5a6470; }
+	#setup button.primary { background: #7cc576; border-color: #7cc576; color: #0b1a0a; }
+	#setup button.primary:hover:not(:disabled) { background: #8fd389; border-color: #8fd389; }
+	#setup button:disabled { opacity: .45; cursor: default; }
+	#setup button[hidden] { display: none; }
+	#setup .hint { margin-top: 12px; color: #8a939c; font-size: 13px; }
+	#setup select { font: inherit; font-weight: 600; color: #e6e9ec; background: #1d2228; border: 1px solid #3a424c; border-radius: 8px; padding: 9px 12px; max-width: 100%; }
+	#setup .hint#quality-about { margin-top: 8px; }
+	#setup .fine { margin-top: 20px; padding-top: 14px; border-top: 1px solid #242a31; color: #6d767f; font-size: 12.5px; }
+	#setup .fine + .fine { margin-top: 8px; padding-top: 0; border-top: 0; }
+	#status:empty, #status-head:empty { display: none; }
+	@media (max-width: 520px) { #setup .card { padding: 22px 18px 18px; } #setup h1 { font-size: 21px; } }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="800" height="600" tabindex="-1"></canvas>
+<div id="hud"></div>
+<div id="loading" hidden><div id="ls-stage"><div id="ls-screens"></div><img id="ls-logo" alt=""><div id="ls-bars"><div id="modes" class="ls-bar"><button data-act="back"></button><button data-act="map5"></button><button data-act="map6"></button><button data-act="sandbox"></button><button data-act="story"></button></div><div class="ls-bar"><span id="label">Starting...</span><span id="pct">0%</span><i class="ls-spin"></i></div></div></div><div id="ls-log"><div id="data"></div><div id="console"></div></div><div id="bar"><div id="fill"></div></div></div>
+<div id="fps"></div>
+<div id="diag"></div>
+<div id="diag-actions" hidden><button id="diag-copy" type="button">Copy details for the developer</button><a id="diag-save" download="gta5-nan-report.txt">Save as file</a></div>
+<div id="toast"></div>
+<div id="setup">
+	<div class="card">
+		<p class="brand">GN-MATH &amp; VEXO-GN / Elijah Whisler &amp; Ayden Romero</p>
+		<h1>GTA V Browser</h1>
+		<p class="lead">The game runs entirely in your browser, from <b>your own copy</b> of the game files as a <code>.zip</code> (about 19.7 GB). This site does not host any game files.</p>
+		<h2>Your browser</h2>
+		<ul id="checks"><li class="wait">Checking…</li></ul>
+		<h2>Graphics</h2>
+		<div class="row"><select id="quality" aria-label="Graphics quality"></select></div>
+		<p class="hint" id="quality-about"></p>
+		<div class="row"><select id="fpscap" aria-label="Frame rate"><option value="20">Steady 20 FPS</option><option value="25">Steady 25 FPS</option><option value="30">Steady 30 FPS</option><option value="0">No cap (as fast as it goes)</option></select></div>
+		<p class="hint">A steady frame rate: frames come at an even pace instead of jumping between fast and slow. Pick the highest one that stays steady while you drive.</p>
+		<div class="row"><select id="sens" aria-label="Mouse sensitivity"><option value="1">Mouse sensitivity 1x</option><option value="1.5">Mouse sensitivity 1.5x</option><option value="2">Mouse sensitivity 2x</option><option value="3">Mouse sensitivity 3x</option></select></div>
+		<h2>Your saves</h2>
+		<div class="row"><button id="save-backup">Back up saves</button><button id="save-restore">Load a backup</button><button id="save-undo" hidden>Undo save import</button><button id="save-manage">Manage saves</button><button id="save-auto">Auto-backup…</button></div>
+		<p class="hint" id="save-hint">Your progress is kept in this browser. A school Chromebook can erase it when you sign out: back it up to a file (Downloads or Google Drive) after you play, and load it here before you start. In the game, F8 downloads a backup. Auto-backup keeps one file up to date by itself every time the game saves. Saves from GTA V on a PC (SGTA50000 and its .bak) can be loaded here too.</p>
+		<h2>Your game files</h2>
+		<div class="row">
+			<button id="resume" class="primary" hidden></button>
+			<button id="choose-zip" class="primary" disabled>Choose your .zip</button>
+			<button id="choose" disabled hidden>Choose a folder instead</button>
+			<button id="start-anyway" hidden>Start anyway</button>
+		</div>
+		<p class="hint" id="pick-hint">Pick your <code>GTA5Webport.zip</code>. Download it <a href="https://drive.google.com/file/d/14nSMYnFJiDz-nlDfPo_OL-sEkaa5L8XI/view?usp=sharing" target="_blank" rel="noopener noreferrer">here</a>.</p>
+		<p class="hint" id="status-head" aria-live="polite"></p>
+		<ul id="status" aria-live="polite"></ul>
+		<p class="fine">Your files are read straight from your disk by this page and never leave your computer. If the browser asks whether to “upload” them, that is only its standard wording for letting a page read a folder or file: nothing is sent anywhere.</p>
+		<p class="fine">Works best in a recent Chrome or Edge on a desktop computer with 8 GB of memory or more. Close other tabs before you start.</p>
+	</div>
+</div>
+<input type="file" id="folder-input" webkitdirectory multiple hidden>
+<input type="file" id="save-input" multiple hidden>
+<div id="save-check" hidden role="dialog" aria-modal="true" aria-labelledby="save-check-title"><div class="box"><h3 id="save-check-title"></h3><ul id="save-check-list"></ul><p class="note" id="save-check-note"></p><button id="save-check-ok">OK</button></div></div>
+<input type="file" id="zip-input" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+<script type="module">
+// Page of the browser build. The engine runs in a dedicated worker (loader.js: its "main thread", where the static constructors and
+// main() run and which may block); the page only owns the canvas, which is transferred to that worker and on to the GPU worker.
+// Query string: ?args=-flag1,-flag2=value (added to the engine command line), ?shot=N (screenshot of every N-th present to the dev server).
+//
+// GitHub Pages build: nothing of the game is hosted with this page. The player picks their own copy of the game folder (the mirror: playgta5.com/b/<build>/ and
+// playgta5.com/data/) and every game file is read from it, by this page (title screen art, font, sound worklet), loader.js (game.wasm), the io worker (the game data)
+// and the GPU worker (the shaders). Only the scripts of the runtime (loader.js, game.js and the workers) come from the site.
+const q = new URLSearchParams(location.search);
+// What the in-game benchmark (the \ key) found faster on this device: URL parameters kept in this browser and applied on every load unless the address sets them itself
+// (?tuned=0 ignores them, ?tuned=reset forgets them).
+(() => {
+	try {
+		if (q.get('tuned') === 'reset') { localStorage.removeItem('gta5-tuned'); return; }
+		if (q.get('tuned') === '0') return;
+		const t = JSON.parse(localStorage.getItem('gta5-tuned') || '{}');
+		// 2026-11-29: the benchmark's winners on the N100 Chromebook (compile spacing at speed 240, no hidden-object culling) are the defaults now: values kept from
+		// older runs for those two are dropped once so the new defaults apply
+		if (localStorage.getItem('gta5-tuned-v') !== '2') { delete t.fastgap; delete t.occl; localStorage.setItem('gta5-tuned', JSON.stringify(t)); localStorage.setItem('gta5-tuned-v', '2'); }
+		for (const [k, v] of Object.entries(t)) if (!q.has(k)) q.set(k, v);
+	} catch (e) { /* nothing kept */ }
+	// uiprobes=N (the benchmark's one switch for both): the interface pictures and the sky's light and ripples every N frames
+	if (q.has('uiprobes')) { for (const k of ['ui', 'probes']) if (!q.has(k)) q.set(k, q.get('uiprobes')); }
+})();
+// URL prefix of the runtime's scripts: this page's own folder (a GitHub Pages project site lives under /<repository>/). The original host served them from
+// /b/8b0b5899ed (index.php put the build id into that text).
+const BASE = new URL('.', location.href).href.replace(/\/$/, '');
+const BUILD = '8b0b5899ed', WASM_BYTES = 63201802;		// the build loader.js and game.js belong to; its game.wasm comes from the player's folder
+// ?log=1: the page, the engine threads and the workers send their log lines to the dev server (browser.log, browser_<ip>.log); off by default: the player's upload
+// bandwidth and this thread's time. The loading screen's own log line and the browser console do not depend on it.
+const remoteLog = q.get('log') === '1';
+const postLog = (text) => { if (remoteLog) fetch('/log', { method: 'POST', body: text }).catch(() => {}); };
+const hud = document.getElementById('hud');
+let gameStarted = false;		// the player's folder has been read and the engine started (the setup screen is gone)
+let popWanted = '', popInfo = null;
+let gameKey = null;
+let mouseSens = 2;		// the mouse's movement times this while the pointer is captured (the setup screen's Mouse sensitivity; ?sens=N)		// (code, down): presses a key for the engine, set by installInput
+if (q.get('drivetest') === '1') window.__driveTest = { started: () => { gameStarted = true; }, keys: (f) => { gameKey = f; } };		// (tests of the benchmark's driver only)		// the people and traffic limit asked for (?pop / the preset) and what io_worker.js reported once it capped the population table
+// Crash reports from the engine threads (prejs.js __crash, loader.js onAbort/onExit): shown in the bottom-left line with a hint when it looks like memory, and posted to the host's log
+// only with ?log=1 (at most 3 per page, ~10 KB each; they were always posted until 2026-10-06, when 10,000 visitors a day made 5,500 posts and a log file per visitor). A normal exit does not report.
+{
+	let posted = 0;
+	new BroadcastChannel('game-crash').onmessage = (ev) => {
+		const m = ev.data;
+		const memory = /memory|OOM|Aborted\(|RangeError|grow/i.test(m.text);
+		const dev = ' deviceMemory ' + (navigator.deviceMemory || '?') + ' GB, cores ' + navigator.hardwareConcurrency;
+		if (remoteLog && posted++ < 3) fetch('/log', { method: 'POST', body: '[page] CRASH (' + m.kind + ', ' + m.thread + ' thread, wasm heap ' + m.heap + ' MB,' + dev + ', ' + location.search + '): ' + m.text + '\n' + m.tail.join('\n') + '\n' }).catch(() => {});
+		try { gameCrash = m.thread + ' thread, ' + m.kind + ': ' + m.text.split('\n')[0].slice(0, 160); } catch (e) { /* the freeze note is not set up */ }
+		const el = document.getElementById('hud');
+		if (el) { el.textContent = 'The game stopped (' + m.kind + '): ' + m.text.split('\n')[0].slice(0, 200) + (memory ? ' - this looks like a lack of memory: close other tabs and reload.' : ' - reload the page.'); el.style.color = '#f96'; }
+	};
+}
+// ---- title screen: the game's own loading screen, LOADINGSCREEN_STARTUP (scaleform_frontend.rpf), redone in HTML ----------------------------------------
+// Ported from its ActionScript (com.rockstargames.gtav.loadingScreens.LOADINGSCREEN_STARTUP, decompiled with JPEXS FFDec) as it plays while the game loads
+// (CTX_GAMELOAD). On the 1280x720 stage (scaled to the window, black outside 16:9): the built-in beach screen and the 17 loadingscreen<N> art screens in one of
+// the movie's six random orders; each is a background panel tilted in 3D (Scaleform's camera: 55 degree field of view around the stage centre, pivot at the
+// layer's top-left; Scaleform's +Z points away from the viewer, CSS's towards it, hence the negated angles) and foreground cut-outs. Every 14 s the next screen
+// slides in (0.85 s, cubic in-out, from alternating sides) and the old one out; a screen's layers tween linearly to their end values over 42 s. The GTA V logo
+// sits bottom left and the instructional button bar bottom right at the boot-time safe zone (7.5 %, CHudTools::GetFakeLoadingScreenSafeZone).
+// Art, logo, spinner and the font ($Font2 = Chalet London 1960) are the game's (phase3/make_title.py): they come from the build's title/ folder in the player's
+// folder (titleArt), and a screen whose art is missing there stays black.
+let stopTitle = () => {};
+let titleArt = () => null;		// name under the build's title/ folder -> blob URL of the player's file (null: not in the folder); set by startGame
+function startTitle() {
+	const stage = document.getElementById('ls-stage'), holder = document.getElementById('ls-screens');
+	const fit = () => {
+		const s = Math.min(innerWidth / 1280, innerHeight / 720);
+		stage.style.transform = 'translate(' + (innerWidth - 1280 * s) / 2 + 'px,' + (innerHeight - 720 * s) / 2 + 'px) scale(' + s + ')';
+	};
+	fit();
+	addEventListener('resize', fit);
+	const L = (tex, w, h, x, y, yr, to) => ({ tex, w, h, x, y, yr, to });
+	const BG = (n, yr, to, x = 98) => L('ls' + n + '_background', 1024, 512, x, 95, yr, to);
+	const FG = (n, name, w, h, x, y, toX, yr = 0) => L('ls' + n + '_' + name, w, h, x, y, yr, { x: toX });
+	const SCREENS = [		// the movie's loadingScreens array: setup (size, position, _yrotation) and tweenTo of every layer, bottom to top
+		[L('beach_bg', 1024, 512, 98, 95, 20, { yr: -6, xr: 5 }), L('beach_fg', 343, 629, 480, 95, 0, { x: 720 })],
+		null,		// loadingscreen_builtin1 (Frisk): its symbols are not in this build's movie, and no order uses it
+		[BG(0, 7, { yr: -7 }), FG(0, 'foreground', 299, 599, 360, 140, 560, 7)],
+		[BG(1, 6, { yr: -12 }), FG(1, 'foreground', 503, 206, 300, 465, 480), FG(1, 'foreground_franklin', 368, 588, 440, 140, 745)],
+		[BG(2, 7, { yr: -5, xr: 5 }), FG(2, 'foreground', 311, 558, 745, 200, 450), FG(2, 'foreground_chop', 320, 512, 640, 260, 310)],
+		[BG(3, 12, { yr: -4 }, 110), FG(3, 'foreground', 412, 609, 440, 120, 730)],		// its foreground_car is an "isInFla" layer missing from the movie: the game shows no car
+		[BG(4, 7, { yr: -4, xr: 5 }), FG(4, 'foreground', 251, 643, 400, 85, 250)],
+		[BG(5, 7, { yr: -6 }), FG(5, 'foreground', 389, 640, 450, 95, 700)],
+		[BG(6, 7, { yr: 0, xr: 5 }), FG(6, 'foreground', 367, 603, 410, 115, 800)],
+		[BG(7, 6, { yr: -6, xr: 5 }), FG(7, 'foreground', 311, 625, 860, 95, 520)],
+		[BG(8, 7, { yr: -5, xr: 5 }), FG(8, 'foreground', 492, 497, 400, 190, 660)],
+		[BG(9, 7, { yr: -3, xr: 5 }), FG(9, 'foreground', 331, 675, 220, 50, 140)],
+		[BG(10, 6, { yr: -5, xr: 5 }), FG(10, 'foreground', 352, 682, 545, 65, 485)],
+		[BG(11, 7, { yr: -3, xr: 5 }), FG(11, 'foreground', 344, 669, 309, 51, 424)],
+		[BG(12, 6, { yr: -4 }), FG(12, 'foreground_michael', 462, 677, 345, 42, 220)],
+		[BG(13, 5, { yr: -6, xr: 5 }), FG(13, 'foreground', 399, 681, 430, 39, 250)],
+		[BG(14, 6, { yr: -2, xr: 5 }), FG(14, 'foreground', 392, 631, 650, 95, 850)],
+		[BG(15, 6, { yr: -3, xr: 5 }), FG(15, 'foreground', 385, 642, 404, 78, 261)],
+		[BG(16, 6, { yr: -3, xr: 5 }), FG(16, 'foreground', 300, 600, 300, 150, 400)],
+	];
+	const ORDERS = [[0, 16, 18, 3, 12, 2, 17, 10, 9, 8, 15, 6, 11, 14, 4, 7, 13], [0, 4, 6, 17, 11, 16, 18, 7, 9, 15, 3, 14, 10, 13, 2, 8, 12],
+		[0, 7, 16, 14, 13, 3, 10, 2, 15, 18, 8, 9, 4, 17, 12, 6, 11], [0, 8, 18, 9, 13, 4, 11, 14, 7, 17, 6, 12, 3, 16, 2, 15, 10],
+		[0, 11, 12, 7, 18, 14, 9, 13, 4, 2, 15, 11, 8, 16, 6, 3, 17], [0, 10, 16, 2, 13, 17, 8, 9, 18, 3, 12, 6, 7, 4, 14, 15, 10]];
+	const order = ORDERS[Math.floor(Math.random() * ORDERS.length)];
+	const cubicInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(2 - 2 * t, 3) / 2);		// TweenStar Cubic.easeInOut
+	// the screen's horizontal position; its layers' cameras stay at the stage centre (Scaleform's camera does not move with the clip)
+	const slide = (s, x) => {
+		s.el.style.transform = 'translateX(' + x + 'px)';
+		for (const c of s.cams) c.style.perspectiveOrigin = (640 - x) + 'px 360px';
+	};
+	const place = (l, x, yr, xr) => { l.el.style.transform = 'translate3d(' + x + 'px,' + l.y + 'px,0) rotateY(' + -yr + 'deg) rotateX(' + -xr + 'deg)'; };
+	// a screen's images, decoded before it may show (the movie waits for its texture dictionary the same way)
+	const prepare = (i) => {
+		const layers = SCREENS[order[i]].map((d) => { const src = titleArt('art/' + d.tex + '.webp'); return { ...d, img: src ? Object.assign(new Image(), { src }) : null }; });
+		return Promise.all(layers.map((l) => l.img && l.img.decode().catch(() => {}))).then(() => layers);
+	};
+	let active = null, leaving = null, index = 0, alt = -1, timer = 0, raf = 0, stopped = false;
+	const show = (defs) => {
+		const now = performance.now();
+		alt = alt <= 0 ? 1 : -1;		// updateScreenIndex: the side alternates
+		const el = document.createElement('div');
+		el.className = 'ls-screen';
+		const cams = [];
+		const s = { el, slideFrom: alt * 1280, start: now, settled: 0, cams, layers: defs.map((d) => {
+			const cam = document.createElement('div'), e = document.createElement('div');
+			cam.className = 'ls-cam';
+			e.className = 'ls-layer';
+			e.style.width = d.w + 'px'; e.style.height = d.h + 'px';
+			e.style.backgroundImage = d.img ? 'url(' + d.img.src + ')' : 'none';
+			cam.appendChild(e);
+			el.appendChild(cam);
+			cams.push(cam);
+			return { el: e, y: d.y, x0: d.x, yr0: d.yr, xr0: 0, x1: d.to.x ?? d.x, yr1: d.to.yr ?? d.yr, xr1: d.to.xr ?? 0 };
+		}) };
+		for (const l of s.layers) place(l, l.x0, l.yr0, l.xr0);
+		slide(s, s.slideFrom);
+		holder.appendChild(el);		// above the screen that leaves
+		if (leaving) leaving.el.remove();
+		leaving = active;
+		if (leaving) { leaving.slideFrom = 0; leaving.slideTo = -alt * 1280; leaving.start = now; }
+		active = s;
+		s.slideTo = 0;
+	};
+	const tick = (now) => {
+		for (const s of [leaving, active]) {
+			if (!s) continue;
+			const p = Math.min(1, (now - s.start) / 850);
+			if (p < 1 || !s.slid) { slide(s, s.slideFrom + (s.slideTo - s.slideFrom) * cubicInOut(p)); s.slid = p === 1; }
+			if (s === active && p === 1 && !s.settled) s.settled = now;		// loadscreenIsSettled: the layers start their 42 s tweens
+			if (s.settled) {
+				const q = Math.min(1, (now - s.settled) / 42000);
+				for (const l of s.layers) place(l, l.x0 + (l.x1 - l.x0) * q, l.yr0 + (l.yr1 - l.yr0) * q, l.xr0 + (l.xr1 - l.xr0) * q);
+			}
+			if (s === leaving && p === 1) { s.el.remove(); leaving = null; }
+		}
+		if (!stopped) raf = requestAnimationFrame(tick);
+	};
+	let next = prepare(0);
+	const cycle = () => next.then((defs) => {
+		if (stopped) return;
+		show(defs);
+		index = (index + 1) % order.length;
+		next = prepare(index);
+		timer = setTimeout(cycle, 14000);		// timerDuration
+	});
+	timer = setTimeout(cycle, 500);
+	raf = requestAnimationFrame(tick);
+	stopTitle = () => { stopped = true; clearTimeout(timer); cancelAnimationFrame(raf); };
+}
+// ---- start choice: Story Mode / Sandbox Mode, and Sandbox Mode's map, in the title screen's button bar ---------------------------------------------------------
+// The game's own loading-time choice (CLoadingScreens::RefreshButtonLayout: "Loading Story Mode" with a spinner, "Online" as a button) with Sandbox Mode in the
+// Online slot. Buttons are laid out like updateButtonLayout: the spinner item rightmost; on PC the icons are key caps (a click works too). Enter = Story Mode;
+// Space = Sandbox Mode, which asks for the map: 5 = the GTA V map, 6 = "GTA VI Map" (the env_test level), Backspace = back. The choice goes into the engine's
+// input block (WasmInputBlock.startMode, wasm/platform/input/browser_input_wasm.cpp): 1 = Story Mode (the release startup: a new game from the Prologue),
+// 2 = Sandbox Mode on the GTA V map (free roam at a random spot with every weapon), 3 = Sandbox Mode on env_test. It can change until the engine takes it
+// (where it reads -level, about 62 % into the load; it waits there if nothing was chosen, and the page then pulses the key caps); after that only the chosen
+// item stays. ?mode=story|sandbox chooses up front (with &map=env_test for Sandbox Mode on env_test).
+let startMode = q.get('mode') === 'story' ? 1 : q.get('mode') === 'sandbox' ? (q.get('map') === 'env_test' ? 3 : 2) : 0;
+let startModeWord = null, startCommitted = false, pickingMap = false, waitingChoice = false;		// waitingChoice: the engine waits for the choice
+const ACTS = {		// button: text, key cap, key codes
+	back: ['Back', 'Backspace', ['Backspace']],
+	map5: ['GTA V Map', '5', ['Digit5', 'Numpad5']],
+	map6: ['GTA VI Map', '6', ['Digit6', 'Numpad6']],
+	sandbox: ['Sandbox Mode', 'Space', ['Space']],
+	story: ['Story Mode', 'Enter', ['Enter', 'NumpadEnter']],
+};
+const LOADING = { 1: 'Loading Story Mode', 2: 'Loading Sandbox Mode: GTA V Map', 3: 'Loading Sandbox Mode: GTA VI Map' };
+const modesEl = document.getElementById('modes'), modeButtons = [...modesEl.querySelectorAll('button')];
+const isMode = (act) => act === 'story' || act === 'sandbox';
+const showModes = () => {
+	for (const b of modeButtons) {
+		const act = b.dataset.act, loading = !pickingMap && (act === 'story' ? startMode === 1 : act === 'sandbox' && startMode >= 2);
+		const text = document.createElement('span'), icon = document.createElement(loading ? 'i' : 'span');
+		text.textContent = loading ? LOADING[startMode] : ACTS[act][0];
+		icon.className = loading ? 'ls-spin' : 'ls-key';
+		icon.textContent = loading ? '' : ACTS[act][1];
+		b.replaceChildren(text, icon);
+		b.style.order = loading ? 1 : 0;
+		b.disabled = startCommitted;
+		b.hidden = startCommitted ? !loading : pickingMap === isMode(act);		// the modes, or the map choice with Back
+		b.classList.toggle('chosen', loading);
+	}
+	if (startMode) modesEl.classList.remove('ask');
+	if (waitingChoice && !startMode) document.getElementById('label').textContent = pickingMap ? 'Choose a map to continue' : 'Choose Story Mode or Sandbox Mode to continue';
+};
+const choose = (m) => {
+	pickingMap = false;
+	if (m !== startMode) {
+		startMode = m;
+		if (startModeWord) Atomics.store(startModeWord, 0, m);
+		postLog('[page] start mode: ' + ({ 1: 'story', 2: 'sandbox', 3: 'sandbox on env_test' })[m]);
+	}
+	showModes();
+};
+const act = (a) => {
+	if (startCommitted) return;
+	if (a === 'story') choose(1);
+	else if (a === 'map5') choose(2);
+	else if (a === 'map6') choose(3);
+	else { pickingMap = a === 'sandbox'; showModes(); }		// Sandbox Mode (or its loading item: change the map) asks for the map; Back closes that
+};
+modesEl.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b && !b.hidden) act(b.dataset.act); });
+addEventListener('keydown', (e) => {
+	if (!gameStarted || startCommitted || e.ctrlKey || e.altKey || e.metaKey || !document.getElementById('loading')) return;		// not while the setup screen is up: its buttons take Enter and Space
+	const b = modeButtons.find((x) => !x.hidden && ACTS[x.dataset.act][2].includes(e.code));
+	if (!b) return;
+	act(b.dataset.act);
+	e.preventDefault(); e.stopImmediatePropagation();
+}, { capture: true });
+showModes();
+// ---- diagnostics and saves, from the workers on the same channel -------------------------------------------------------------------------------------------
+// The GPU worker reports the device (and what it lacks) and the first kinds of WebGPU errors: shown top right, so that a screenshot says what went wrong on a
+// device nobody here has. The io worker reports every save it stores (IndexedDB "gta5-userdata", see io_worker.js) and loader.js how many it put back at start.
+let diagInfo = '', diagErrors = '', diagTimer = 0;
+function showDiag(m) {
+	const el = document.getElementById('diag');
+	if (m.gpuInfo) {
+		const lack = m.gpuInfo.lacking.filter((f) => GPU_FEATURES.includes(f));
+		console.log('[page] GPU: ' + m.gpuInfo.name + (m.gpuInfo.lacking.length ? ', lacking ' + m.gpuInfo.lacking.join(', ') : ''));
+		diagInfo = lack.length ? 'GPU ' + m.gpuInfo.name + ' lacks ' + lack.join(', ') + ' (worked around)' : '';
+	}
+	if (m.gpuError) { console.warn('[page] GPU error: ' + m.gpuError); diagErrors += (diagErrors ? '\n' : '') + 'Graphics error ' + m.kinds + ': ' + m.gpuError; }
+	el.textContent = [diagInfo, diagErrors].filter(Boolean).join('\n');
+	el.classList.remove('gone');
+	clearTimeout(diagTimer);
+	diagTimer = setTimeout(() => el.classList.add('gone'), diagErrors ? 90000 : 20000);
+}
+// The freeze note: no frame for over 3 s once the world is up. The GPU worker says what it was waiting for (wgpu_worker.js stallState); the io worker's last report says
+// whether the game is waiting for a file. Written in the top right corner and kept until frames come back, so a screenshot shows where it stuck.
+let gameTail = [], gameHang = null, gameCrash = '', streamDev = {}, gameMem = '';
+let worldUp = false, freezeLast = 0, freezeGpu = null, lastIoRep = null, lastFrameT = 0, freezeShown = false;
+function freezeText(now) {
+	const g = freezeGpu && now - freezeLast < 2500 ? freezeGpu : null, io = lastIoRep;
+	const lines = ['FROZEN ' + Math.round((now - lastFrameT) / 1000) + ' s (screenshot this)'];
+	if (!g) lines.push('graphics worker: not answering (stuck in a loop)');
+	else {
+		lines.push('graphics worker: ' + g.stage + ' for ' + g.stageS + ' s, last command ' + g.lastOp + ', ' + g.ringBytes + ' bytes queued');
+		lines.push('waiting answers: read-backs ' + g.readbacks + ', occlusion ' + g.resolves + ', fences ' + g.fences + ', compiles ' + g.compiles + (g.skips ? ' · went on after: ' + g.skips : ''));
+	}
+	if (io && io.open) lines.push('game data: ' + io.open + ' reads open, oldest ' + io.oldestS + ' s: ' + io.oldestPath);
+	else if (io) lines.push('game data: no read waiting');
+	if (io && io.wanted) for (const w of io.wanted) lines.push('game asked for (' + w.ago + ' s ago' + (w.upcoming ? ', not issued yet' : '') + '): ' + w.path.slice(-60) + ' @' + w.off + (w.inZip ? '' : ' MISSING FROM THE ZIP'));
+	if (io && io.slots !== undefined) lines.push('read slots ' + io.slots + ', requested and not taken ' + io.untaken + ', found late ' + io.rescued);
+	if (gameMem) { const rv = /resource virtual (\d+)\/(\d+) MB/.exec(gameMem); lines.push('game memory: ' + (rv ? 'resource ' + rv[1] + ' of ' + rv[2] + ' MB' + (+rv[1] > +rv[2] * 0.95 ? ' (FULL)' : '') : gameMem.replace(/^.*?mem:\s*/, '').slice(0, 110))); }
+	for (const k of Object.keys(streamDev)) lines.push(streamDev[k].replace(/^.*?streaming dev/, 'streaming dev').slice(0, 120));
+	if (g && /^idle/.test(g.stage) && !(io && io.open)) lines.push('the game itself stopped sending frames');
+	if (gameCrash) lines.push('a game thread stopped: ' + gameCrash);
+	if (gameHang) lines.push('game said (' + gameHang.thread + ', ' + Math.round((now - gameHang.t) / 1000) + ' s ago): ' + gameHang.text.slice(0, 160));
+	if (gameTail.length) lines.push('last game lines:', ...gameTail.map((l) => l.slice(0, 120)));
+	return lines.join('\n');
+}
+function freezeNote(st) { freezeGpu = st; freezeLast = performance.now(); }
+setInterval(() => {
+	const el = document.getElementById('diag'), now = performance.now();
+	if (document.hidden) lastFrameT = 0;		// no frames in a hidden tab
+	if (!worldUp || !lastFrameT || now - lastFrameT < 3500) { if (freezeShown) { freezeShown = false; el.textContent = [diagInfo, diagErrors].filter(Boolean).join('\n'); if (!el.textContent) el.classList.add('gone'); } return; }
+	freezeShown = true;
+	const t = freezeText(now);
+	if (now - lastFrameT > 3500 && !freezeText.logged) { freezeText.logged = true; console.warn('[page] ' + t); }
+	el.textContent = t;
+	el.classList.remove('gone');
+	clearTimeout(diagTimer);
+}, 1000);
+// The NaN hunt's full report (?nanhunt=1: the device, the bad draw's inputs and its shaders): copied or saved by the player and sent with the bug report. Press Esc
+// first to free the mouse from the game.
+function showNanReport(report) {
+	const box = document.getElementById('diag-actions'), copy = document.getElementById('diag-copy'), save = document.getElementById('diag-save');
+	console.log(report);
+	save.href = URL.createObjectURL(new Blob([report], { type: 'text/plain' }));
+	copy.onclick = () => navigator.clipboard.writeText(report).then(() => toast('Copied: paste it into your message'), () => toast('Copying failed: use "Save as file" instead'));
+	box.hidden = false;
+	const el = document.getElementById('diag');
+	el.textContent += '\nPress Esc to free the mouse, then copy the details or save them as a file and send them.';
+	el.classList.remove('gone');
+	clearTimeout(diagTimer);
+	box.style.top = Math.round(el.getBoundingClientRect().bottom + 6) + 'px';		// below the corner text, however many lines it has
+}
+// ---- save backups: the game's files under /userdata (savegames, settings) as kept in IndexedDB "gta5-userdata" by io_worker.js, written to a .json file the player keeps
+// (a managed school Chromebook can wipe a site's data at sign-out) and read back into IndexedDB before the game starts (loader.js puts them into /userdata then).
+const saveDb = () => new Promise((res, rej) => { const r = indexedDB.open('gta5-userdata', 1); r.onupgradeneeded = () => r.result.createObjectStore('files'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const idbReq = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const toB64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return btoa(s); };
+const fromB64 = (b) => { const s = atob(b), u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); return u8; };
+async function backupBlob() {		// { blob, n, saves } of every /userdata file, or null when there is none
+	const db = await saveDb();
+	try {
+		const st = db.transaction('files', 'readonly').objectStore('files');
+		const [keys, vals] = await Promise.all([idbReq(st.getAllKeys()), idbReq(st.getAll())]);
+		const files = {};
+		let n = 0, saves = 0;
+		keys.forEach((k, i) => {
+			const v = vals[i];
+			if (typeof k !== 'string' || !k.startsWith('/userdata/') || !v || !v.data) return;
+			files[k] = { mtime: v.mtime || 0, data: toB64(v.data instanceof Uint8Array ? v.data : new Uint8Array(v.data)) };
+			n++; if (v.data.length >= 65536) saves++;
+		});
+		if (!n) return null;
+		return { blob: new Blob([JSON.stringify({ kind: 'gta5-browser-saves', version: 1, made: new Date().toISOString(), files })], { type: 'application/json' }), n, saves };
+	} finally { db.close(); }
+}
+// Auto-backup: a file the player picks once (Google Drive on a Chromebook, so a wipe at sign-out cannot touch it), rewritten with every save whenever the game saves. The
+// file's handle is kept in IndexedDB ('page:autobackup', a key the game never sees). Chrome may ask again on a later visit before the page can write: the next click asks.
+let abHandle = null, abPending = false;
+async function abWrite(fromClick) {
+	if (!abHandle) return false;
+	let perm = await abHandle.queryPermission({ mode: 'readwrite' });
+	if (perm !== 'granted' && fromClick) perm = await abHandle.requestPermission({ mode: 'readwrite' });
+	if (perm !== 'granted') { abPending = true; return false; }
+	const b = await backupBlob();
+	if (!b) return false;
+	const w = await abHandle.createWritable();
+	await w.write(b.blob); await w.close();
+	abPending = false;
+	return true;
+}
+function abButton() {
+	const el = document.getElementById('save-auto');
+	el.textContent = abHandle ? 'Auto-backup: on (' + abHandle.name + ')' : 'Auto-backup…';
+}
+async function abChoose() {
+	if (typeof showSaveFilePicker !== 'function') { toast('This browser cannot keep writing a file: use Back up saves (or F8) instead'); return; }
+	const h = await showSaveFilePicker({ suggestedName: 'gta5-saves-auto.json', types: [{ description: 'GTA V browser saves', accept: { 'application/json': ['.json'] } }] });
+	abHandle = h;
+	try { const db = await saveDb(); await new Promise((res, rej) => { const t = db.transaction('files', 'readwrite'); t.objectStore('files').put(h, 'page:autobackup'); t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); }); db.close(); } catch (e) { /* kept for this visit only */ }
+	abButton();
+	const wrote = await abWrite(true);
+	toast(wrote ? 'Auto-backup on: ' + h.name + ' is rewritten every time the game saves' : 'Auto-backup on: ' + h.name + ' is written at the next save');
+}
+async function backupSaves() {
+	const db = await saveDb();
+	try {
+		const st = db.transaction('files', 'readonly').objectStore('files');
+		const [keys, vals] = await Promise.all([idbReq(st.getAllKeys()), idbReq(st.getAll())]);
+		const files = {};
+		let n = 0, saves = 0;
+		keys.forEach((k, i) => {
+			const v = vals[i];
+			if (typeof k !== 'string' || !k.startsWith('/userdata/') || !v || !v.data) return;
+			files[k] = { mtime: v.mtime || 0, data: toB64(v.data instanceof Uint8Array ? v.data : new Uint8Array(v.data)) };
+			n++; if (v.data.length >= 65536) saves++;
+		});
+		if (!n) { toast('No saves in this browser yet: the game saves after a mission, or at a safehouse bed'); return; }
+		const blob = new Blob([JSON.stringify({ kind: 'gta5-browser-saves', version: 1, made: new Date().toISOString(), files })], { type: 'application/json' });
+		const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: 'gta5-saves-' + new Date().toISOString().slice(0, 10) + '.json' });
+		document.body.appendChild(a); a.click(); a.remove();
+		setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+		toast('Backup downloaded: ' + saves + ' save' + (saves === 1 ? '' : 's') + ' and ' + (n - saves) + ' settings file' + (n - saves === 1 ? '' : 's'));
+	} finally { db.close(); }
+}
+// The game's own save files from a PC copy of GTA V (Documents\Rockstar Games\GTA V\Profiles\<id>\SGTA50000 ... SGTA50015, and the game's .bak copies of them): put into
+// the save folder of this browser's profile. The engine names that folder itself, so it is taken from a save already here; with none, the player saves once in the game
+// first. A file named SGTA5000N(.bak) goes to slot N (a .bak only when the same pick has no file without .bak for that slot); any other name goes to the first free slot.
+// What can be checked before a save goes in: GTA V's PC save files start with a 4-byte version (1) and the save's name in UTF-16 (the last mission, the completion and the
+// date, as the game's Load Game list shows them), then the encrypted game state. The version of the game that wrote it is not in the readable part: the date gives the era.
+function checkGameSave(name, d) {
+	const r = { name, ok: false, why: '', title: '', era: '' };
+	if (d.length < 64 * 1024 || d.length > 4 * 1048576) { r.why = 'its size (' + Math.round(d.length / 1024) + ' KB) is not that of a GTA V save (about 480 KB)'; return r; }
+	if (!(d[0] === 0 && d[1] === 0 && d[2] === 0 && d[3] === 1)) { r.why = 'it does not start like a GTA V PC save (a console save, or another file)'; return r; }
+	let t = '';
+	for (let i = 4; i + 1 < Math.min(d.length, 4 + 512); i += 2) { const c = d[i] | (d[i + 1] << 8); if (!c) break; t += String.fromCharCode(c); }
+	if (!t || /[\u0000-\u001f]/.test(t)) { r.why = 'its save name cannot be read: the file looks damaged'; return r; }
+	r.ok = true; r.title = t;
+	const m = /(\d{2})\/(\d{2})\/(\d{2})\s/.exec(t + ' ');
+	if (m) {
+		const y = 2000 + +m[3], when = new Date(y, +m[1] - 1, +m[2]);
+		r.era = when < new Date(2015, 3, 14) ? 'a date before GTA V came out on PC (the clock of that computer was off)' :
+			when < new Date(2015, 6, 1) ? 'the first PC version (spring 2015): the closest to this site\'s older build' :
+			when < new Date(2017, 0, 1) ? 'a PC version from ' + y + ' (an update after the first release)' : 'a PC version from ' + y + ' (much newer than this site\'s build)';
+	}
+	return r;
+}
+function showSaveCheck(title, rows, note) {
+	const box = document.getElementById('save-check'), list = document.getElementById('save-check-list');
+	document.getElementById('save-check-title').textContent = title;
+	list.replaceChildren(...rows.map((x) => { const li = document.createElement('li'); li.className = x[0]; li.textContent = (x[0] === 'ok' ? '\u2713 ' : x[0] === 'bad' ? '\u2717 ' : '') + x[1]; return li; }));
+	document.getElementById('save-check-note').textContent = note || '';
+	box.hidden = false;
+	const ok = document.getElementById('save-check-ok');
+	ok.onclick = () => { box.hidden = true; };
+	ok.focus();
+}
+async function importGameSaves(list) {
+	// checked first: a file that is not a GTA V PC save is not put in (the popup says why)
+	const checks = [];
+	for (const f of list) checks.push(Object.assign(checkGameSave(f.name, new Uint8Array(await f.arrayBuffer())), { file: f }));
+	const rows = [];
+	for (const c of checks) {
+		if (!c.ok) { rows.push(['bad', c.name + ': not loaded, ' + c.why]); continue; }
+		rows.push(['ok', c.name + ': a GTA V PC save, "' + c.title + '"']);
+		if (c.era) rows.push(['', '    made with ' + c.era]);
+	}
+	const good = checks.filter((c) => c.ok).map((c) => c.file);
+	if (!good.length) { showSaveCheck('This is not a save this game can use', rows, 'Nothing was changed.'); return []; }
+	let done;
+	try { done = await importGameSavesChecked(good); }
+	catch (e) { rows.push(['bad', 'Not loaded: ' + (e && e.message || e)]); showSaveCheck('The save could not go in yet', rows, 'Nothing was changed.'); return []; }
+	rows.push(['ok', 'Put in: ' + done.join(', ')]);
+	showSaveCheck('Save checked and loaded', rows, 'The file is a real GTA V save and is in place. Whether this site\'s older build can open it shows only in the game: start it and open Pause > Game > Load Game. If the save is listed and loads, it works. If it is not listed, or loading it fails or freezes, this build cannot read saves from that version of GTA V.');
+	return done;
+}
+async function importGameSavesChecked(list) {
+	const db = await saveDb();
+	try {
+		const st = db.transaction('files', 'readonly').objectStore('files');
+		const keys = (await idbReq(st.getAllKeys())).filter((k) => typeof k === 'string');
+		// the folder of a save the game made here (this build's own layout, whatever it is), else its Profiles/<id>/ folder
+		const prof = keys.map((k) => /^(\/userdata\/.*\/)SGTA5\d{4}(\.bak)?$/i.exec(k)).find(Boolean) || keys.map((k) => /^(\/userdata\/.*\/Profiles\/[^/]+\/)/.exec(k)).find(Boolean);
+		if (!prof) {
+			const have = keys.filter((k) => k.startsWith('/userdata/')).map((k) => k.replace(/^\/userdata\/Documents\//, ''));
+			throw new Error('no save from the game is in this browser yet (' + (have.length ? 'it has: ' + have.slice(0, 6).join(', ') + (have.length > 6 ? ' and ' + (have.length - 6) + ' more' : '') : 'it has no game files at all') +
+				'). Save in the game until the note "Game saved" shows at the bottom right (finish a mission, or sleep in a safehouse bed), reload this page, then load your save files');
+		}
+		const dir = prof[1];
+		const used = new Set(keys.filter((k) => k.startsWith(dir)).map((k) => k.slice(dir.length)));
+		const named = new Map(), others = [];
+		for (const f of list) {
+			const m = /^(SGTA5\d{4})(\.bak)?$/i.exec(f.name);
+			if (m) { const slot = m[1].toUpperCase(); if (!named.has(slot) || named.get(slot).bak) named.set(slot, { f, bak: !!m[2] }); }
+			else others.push(f);
+		}
+		// a slot the game already uses is never overwritten (a save named SGTA50000 replaced the player's own in-game save): such a file goes to the first free slot
+		for (const [slot, x] of [...named]) if (used.has(slot)) { named.delete(slot); others.push(x.f); }
+		const plan = [...named].map(([slot, x]) => [slot, x.f]);
+		for (const f of others) {
+			let n = 0;
+			while (n < 16 && (used.has('SGTA5' + String(n).padStart(4, '0')) || named.has('SGTA5' + String(n).padStart(4, '0')))) n++;
+			if (n >= 16) throw new Error('all 16 save slots are taken: name the file SGTA50000 ... SGTA50015 to pick the one it replaces');
+			const slot = 'SGTA5' + String(n).padStart(4, '0');
+			named.set(slot, { f }); plan.push([slot, f]);
+		}
+		const recs = [];
+		for (const [slot, f] of plan) {
+			const data = new Uint8Array(await f.arrayBuffer());
+			if (data.length < 1024 || data.length > 16 * 1048576) throw new Error(f.name + ' does not look like a GTA V save (' + data.length + ' bytes)');
+			recs.push([dir + slot, { data, mtime: f.lastModified || Date.now() }, f.name]);
+		}
+		// what was put in (and anything it replaced) is remembered, so "Undo save import" can take it out again
+		const prev = await idbReq(db.transaction('files', 'readonly').objectStore('files').get('page:imported')) || { keys: [] };
+		const olds = await Promise.all(recs.map(([k]) => idbReq(db.transaction('files', 'readonly').objectStore('files').get(k))));
+		await new Promise((res, rej) => {
+			const t = db.transaction('files', 'readwrite'), w = t.objectStore('files');
+			recs.forEach(([k, v], i) => { if (olds[i] && !prev.keys.includes(k)) w.put(olds[i], 'page:replaced:' + k); w.put(v, k); });
+			w.put({ keys: [...new Set([...prev.keys, ...recs.map(([k]) => k)])] }, 'page:imported');
+			t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error);
+		});
+		updateUndoButton();
+		return recs.map(([k, , name]) => name + ' -> ' + k.slice(dir.length));
+	} finally { db.close(); }
+}
+// "Undo save import": the imported saves out, what they replaced back (a save this build cannot read stopped the game at "Loading Story Mode", in its profile settings)
+async function undoSaveImport() {
+	const db = await saveDb();
+	try {
+		const st = db.transaction('files', 'readonly').objectStore('files');
+		const imp = await idbReq(st.get('page:imported'));
+		if (!imp || !imp.keys.length) return 0;
+		const olds = await Promise.all(imp.keys.map((k) => idbReq(db.transaction('files', 'readonly').objectStore('files').get('page:replaced:' + k))));
+		await new Promise((res, rej) => {
+			const t = db.transaction('files', 'readwrite'), w = t.objectStore('files');
+			imp.keys.forEach((k, i) => { if (olds[i]) { w.put(olds[i], k); w.delete('page:replaced:' + k); } else w.delete(k); });
+			w.delete('page:imported');
+			t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error);
+		});
+		return imp.keys.length;
+	} finally { db.close(); }
+}
+// "Manage saves": every save in this browser by the name the game gives it, each with a Delete button
+async function listSaves() {
+	const db = await saveDb();
+	try {
+		const st = db.transaction('files', 'readonly').objectStore('files');
+		const [keys, vals] = await Promise.all([idbReq(st.getAllKeys()), idbReq(st.getAll())]);
+		return keys.map((k, i) => [k, vals[i]]).filter(([k, v]) => typeof k === 'string' && k.startsWith('/userdata/') && /\/SGTA5\d{4}(\.bak)?$/i.test(k) && v && v.data)
+			.map(([k, v]) => { const c = checkGameSave(k, v.data instanceof Uint8Array ? v.data : new Uint8Array(v.data)); return { key: k, slot: k.split('/').pop(), title: c.ok ? c.title : '(name unreadable)' }; })
+			.sort((a, b) => a.slot.localeCompare(b.slot));
+	} finally { db.close(); }
+}
+async function deleteSave(key) {
+	const db = await saveDb();
+	try {
+		await new Promise((res, rej) => { const t = db.transaction('files', 'readwrite'); t.objectStore('files').delete(key); t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); });
+	} finally { db.close(); }
+}
+async function showSaveManager() {
+	const saves = await listSaves();
+	showSaveCheck(saves.length ? 'Saves in this browser' : 'No saves in this browser', [], saves.length ? 'Delete a save the game cannot open (one that stops it at "Loading Story Mode"). Back up first (Back up saves) if you are not sure.' : 'The game saves after a mission, or at a safehouse bed.');
+	const list = document.getElementById('save-check-list');
+	for (const sv of saves) {
+		const li = document.createElement('li');
+		const b = Object.assign(document.createElement('button'), { className: 'del', textContent: 'Delete' });
+		b.onclick = () => {
+			if (gameStarted) { toast('Reload the page first'); return; }
+			if (!confirm('Delete ' + sv.slot + ' "' + sv.title + '"? This cannot be undone.')) return;
+			deleteSave(sv.key).then(() => { li.remove(); toast('Deleted ' + sv.slot); }, (e) => toast('Could not delete: ' + (e && e.message || e)));
+		};
+		li.append(sv.slot + ': ' + sv.title, b);
+		list.append(li);
+	}
+}
+function updateUndoButton() {
+	saveDb().then((db) => idbReq(db.transaction('files', 'readonly').objectStore('files').get('page:imported')).then((imp) => { db.close(); document.getElementById('save-undo').hidden = !(imp && imp.keys.length); }), () => {});
+}
+async function restoreSaves(file) {
+	let j;
+	try { j = JSON.parse(await file.text()); } catch (e) { throw new Error('that file is not a save backup'); }
+	if (!j || j.kind !== 'gta5-browser-saves' || !j.files) throw new Error('that file is not a save backup');
+	const entries = Object.entries(j.files).filter(([k, v]) => typeof k === 'string' && k.startsWith('/userdata/') && !k.includes('..') && v && typeof v.data === 'string');
+	if (!entries.length) throw new Error('the backup is empty');
+	const db = await saveDb();
+	try {
+		await new Promise((res, rej) => {
+			const t = db.transaction('files', 'readwrite'), st = t.objectStore('files');
+			for (const [k, v] of entries) st.put({ data: fromB64(v.data), mtime: +v.mtime || Date.now() }, k);
+			t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error);
+		});
+	} finally { db.close(); }
+	return entries.length;
+}
+{
+	const input = document.getElementById('save-input');
+	document.getElementById('save-backup').onclick = () => backupSaves().catch((e) => toast('Backup failed: ' + (e && e.message || e)));
+	document.getElementById('save-restore').onclick = () => { input.value = ''; input.click(); };
+	document.getElementById('save-undo').onclick = () => {
+		if (gameStarted) { toast('Reload the page first'); return; }
+		undoSaveImport().then((n) => { updateUndoButton(); showSaveCheck('Save import undone', [['ok', n + ' imported save' + (n === 1 ? '' : 's') + ' taken out; anything they had replaced is back']], 'Start the game as before.'); },
+			(e) => toast('Could not undo: ' + (e && e.message || e)));
+	};
+	updateUndoButton();
+	document.getElementById('save-auto').onclick = () => abChoose().catch((e) => { if (e && e.name !== 'AbortError') toast('Auto-backup not set: ' + (e && e.message || e)); });
+	saveDb().then((db) => idbReq(db.transaction('files', 'readonly').objectStore('files').get('page:autobackup')).then((h) => { db.close(); if (h && typeof h.queryPermission === 'function') { abHandle = h; abButton(); } }), () => {});
+	// every save the io worker stores (io_worker.js userdataWrite posts {saved, bytes}): the auto-backup file rewritten (savegames only, not the small settings files)
+	new BroadcastChannel('game-progress').addEventListener('message', (ev) => {
+		const m = ev.data;
+		if (!m || m.saved === undefined || m.error || m.deleted || !(m.bytes >= 65536) || !abHandle) return;
+		abWrite(false).then((ok) => { if (ok) toast('Game saved and backed up to ' + abHandle.name); else if (abPending) toast('Game saved: click the game once to let the auto-backup write ' + abHandle.name); }, (e) => toast('Auto-backup failed: ' + (e && e.message || e)));
+	});
+	addEventListener('pointerdown', () => { if (abPending && abHandle) abWrite(true).then((ok) => { if (ok) toast('Backed up to ' + abHandle.name); }, () => {}); }, { capture: true });
+	document.getElementById('save-manage').onclick = () => showSaveManager().catch((e) => toast('Could not list the saves: ' + (e && e.message || e)));
+	input.onchange = () => {
+		const all = [...(input.files || [])];
+		const f = all[0];
+		if (!f) return;
+		if (gameStarted) { toast('Reload the page, then load the backup before you start the game'); return; }
+		const hint = document.getElementById('save-hint');
+		if (all.length > 1 || !/\.json$/i.test(f.name)) {		// the game's own save files (SGTA5000N, .bak)
+			importGameSaves(all).then((done) => { if (!done.length) return; hint.textContent = 'Loaded: ' + done.join(', ') + '. Start the game and pick it from the pause menu (Game > Load Game). A save from a much newer version of GTA V may not load in this one.'; },
+				(e) => toast('Could not load it: ' + (e && e.message || e)));
+			return;
+		}
+		restoreSaves(f).then((n) => { toast('Backup loaded (' + n + ' files): start the game and load your save'); document.getElementById('save-hint').textContent = 'Backup loaded from ' + f.name + ' (' + n + ' files). Start the game: your progress is back.'; },
+			(e) => toast('Could not load it: ' + (e && e.message || e)));
+	};
+	addEventListener('keydown', (e) => {		// F8 in the game: a backup of the saves as they are now (the key does not reach the game)
+		if (e.code !== 'F8' || !gameStarted) return;
+		e.preventDefault(); e.stopImmediatePropagation();
+		backupSaves().catch((err) => toast('Backup failed: ' + (err && err.message || err)));
+	}, { capture: true });
+}
+let toastTimer = 0;
+function toast(text) {
+	const el = document.getElementById('toast');
+	el.textContent = text;
+	el.classList.add('on');
+	clearTimeout(toastTimer);
+	toastTimer = setTimeout(() => el.classList.remove('on'), 3500);
+}
+function showSave(m) {
+	if (m.userdataRestored !== undefined) { if (m.userdataRestored > 0) toast('Your saved game data was loaded'); return; }
+	console.log('[page] ' + (m.deleted ? 'save data deleted: ' : 'save data stored: ') + m.saved + (m.bytes ? ' (' + m.bytes + ' bytes)' : '') + (m.error ? ' FAILED: ' + m.error : ''));
+	if (m.error) toast('The game could not be saved in this browser: ' + m.error);
+	else if (!m.deleted && m.bytes >= 65536) toast('Game saved (F8 downloads a backup copy)');		// savegames (~0.5 MB); settings files are small
+}
+
+// ---- loading progress: the engine (prejs.js, loader.js) and the GPU worker publish {pct, label} on a BroadcastChannel ------------------
+function startProgress() {
+	const loading = document.getElementById('loading'), fill = document.getElementById('fill'), label = document.getElementById('label'), pct = document.getElementById('pct');
+	let target = 0, shown = 0, ready = false, dirty = false, loadingGone = false;
+	let dataBytes = 0, worldBase = -1;
+	const samples = [];
+	let lastLine = '';
+	const consoleEl = document.getElementById('console');
+	const bc = new BroadcastChannel('game-progress');
+	let lastActivity = performance.now(), stallLogged = 0, lastLabel = '';
+	bc.onmessage = (ev) => {
+		const m = ev.data;
+		if (m && m.popcycle) { popInfo = m.popcycle; return; }		// io_worker.js popcycleBytes: the population table was read and capped
+		lastActivity = performance.now();
+		if (m.dl) {		// bytes of game data read by the io worker since its last report
+			dataBytes += m.dl;
+			samples.push([performance.now(), m.dl]);
+			return;
+		}
+		if (m.hang) {		// a stall report (Hang Detect, POSSIBLE STALL) is kept for a minute over routine errors (an audio line every few seconds hid it)
+			const now = performance.now(), stall = /Hang Detect|POSSIBLE STALL/.test(m.hang);
+			if (stall || !gameHang || !gameHang.stall || now - gameHang.t > 60000) gameHang = { text: m.hang, thread: m.thread, t: now, stall };
+			return;
+		}		// the game's own stall reports and errors (game.js consoleLine): the freeze note
+		if (m.lines) {
+			for (const l of m.lines) { gameTail.push(l); if (gameTail.length > 4) gameTail.shift(); const d = /streaming dev (\d+):/.exec(l); if (d) streamDev[d[1]] = l; if (/\[wasm\] mem:/.test(l)) gameMem = l; }
+			if (loadingGone || !m.lines.length) return;		// the log line above the progress bar is gone: no DOM work for it during play
+			lastLine = m.lines[m.lines.length - 1];
+			dirty = true;
+			return;
+		}
+		if (m.gpuStall) { freezeNote(m.gpuStall); return; }
+		if (m.gpuInfo || m.gpuError) { showDiag(m); return; }
+		if (m.nanReport) { showNanReport(m.nanReport); return; }
+		if (m.saved !== undefined || m.userdataRestored !== undefined) { showSave(m); return; }
+		if (m.ioError) { hud.textContent = 'Game data: ' + m.ioError + '. Check that your game folder is complete and still in place, then reload the page.'; hud.style.color = '#f96'; return; }		// io_worker.js localError
+		if (m.gpuLost) { hud.textContent = 'The graphics device was lost (' + m.gpuLost + '): the screen will stay black. Reload the page.'; hud.style.color = '#f66'; return; }
+		if (m.error) { label.textContent = m.error; label.style.color = '#e66'; return; }
+		if (m.pct > target) { target = m.pct; if (m.label) { lastLabel = m.label; if (!waitingChoice) label.textContent = m.label; } if (m.pct >= 72 && worldBase < 0) worldBase = dataBytes; }
+		if (m.choice && !startMode) { waitingChoice = true; modesEl.classList.add('ask'); showModes(); }		// the engine waits for the choice: showModes asks for it in the label
+		if (m.commit) { startCommitted = true; pickingMap = false; if (m.mode) startMode = m.mode; showModes(); }		// the engine took the choice
+		if (m.compiling !== undefined && !waitingChoice) { label.textContent = lastLabel = 'Preparing shaders' + (m.compiling > 0 ? ' (' + m.compiling + ' left)' : ''); target = Math.max(target, 99); }		// the world is up; the GPU worker holds it until its pipelines are compiled
+		if (m.world) { ready = true; worldUp = true; hud.textContent = 'click the game to capture the mouse (Esc releases it, Shift+P switches keyboard mode, = shows FPS)'; setTimeout(() => { hud.textContent = ''; }, 15000); }
+	};
+	// Between reports the bar creeps forward (at most 6 points past the last report) so a long stage does not look frozen.
+	const dataEl = document.getElementById('data');
+	const WORLD_BYTES = 1.2e9;		// game data the world needs after the scripts start (measured: about 1.2-1.4 GB the first time)
+	// Stall watchdog: nothing (no log line, no data, no progress) from any engine thread for 30 s while loading. A tab that ran out of memory dies ("Aw, Snap!") and cannot say so,
+	// but one that is thrashing or deadlocked can: show it, and leave a timestamped line in the server log for diagnosis.
+	setInterval(() => {
+		if (ready) return;
+		if (waitingChoice) { if (!startMode) { lastActivity = performance.now(); return; } waitingChoice = false; label.textContent = lastLabel; }
+		const quiet = (performance.now() - lastActivity) / 1000;
+		if (quiet > 30) {
+			label.textContent = 'No progress for ' + (quiet | 0) + ' s' + (lastLabel ? ' (last step: ' + lastLabel + ')' : '') + ': the device may be out of memory. Close other tabs, or reload.';
+			label.style.color = '#e96';
+			if (quiet - stallLogged > 30) { stallLogged = quiet; postLog('[page] STALL: no progress for ' + (quiet | 0) + ' s, last step "' + lastLabel + '", shown ' + shown.toFixed(0) + '%'); }
+		} else if (stallLogged) { stallLogged = 0; label.style.color = ''; }
+	}, 2000);
+	const progressTimer = setInterval(() => {
+		const now = performance.now();
+		while (samples.length && now - samples[0][0] > 3000) samples.shift();
+		const speed = samples.reduce((a, x) => a + x[1], 0) / 3;
+		if (dataBytes) dataEl.textContent = 'Game data read: ' + (dataBytes / 1048576 | 0) + ' MB' + (speed > 1e4 ? ' (' + (speed / 1048576).toFixed(1) + ' MB/s)' : '');
+		// from the scripts stage on, progress also follows the data that arrives (72 -> 98 %)
+		if (worldBase >= 0 && !ready) target = Math.max(target, 72 + 26 * Math.min(1, (dataBytes - worldBase) / WORLD_BYTES));
+		const cap = ready ? 100 : Math.min(99, target + 6);
+		const goal = ready ? 100 : (shown < target ? target : cap);
+		shown += (goal - shown) * (goal === target || ready ? 0.12 : 0.004);
+		if (dirty) {		// the newest line only
+			dirty = false;
+			consoleEl.textContent = lastLine;
+		}
+		fill.style.width = shown.toFixed(1) + '%';
+		pct.textContent = Math.round(shown) + '%';
+		if (ready && shown > 99.5) { loading.classList.add('done'); setTimeout(() => { loading.remove(); stopTitle(); }, 1000); loadingGone = true; clearInterval(progressTimer); }		// once: the page does no loading-screen work during play
+	}, 50);
+}
+// The overlay's detail lines from the GPU worker's numbers (all per frame, ms): ms (frame time), draws, idle (the worker had no commands: waiting for the game), wait (it waited
+// for the GPU: a frame slot or a fence), gpu (some submitted work was not finished yet), pipe/up (pipeline creation, uploads). The slowest part: the GPU when it is busy nearly
+// the whole frame, the worker ("translating draws") when it is; otherwise the game's own threads (not measured directly: what is left).
+function fpsDetail(d) {
+	const ms = (x) => (x < 10 ? x.toFixed(1) : Math.round(x)) + ' ms';
+	const work = Math.max(0, d.ms - d.idle - d.wait), gpu = d.gpu || 0;
+	// "GPU busy" is the time from a submit until the work is done: Chrome's GPU process handling every draw (a CPU cost per draw) and the graphics chip's own work
+	const slowest = gpu >= 0.85 * d.ms ? 'the graphics side (Chrome\'s GPU process and the chip: fewer draws or pixels help)' : work >= 0.8 * d.ms ? 'translating draws (CPU)' : 'the game\'s threads (CPU)';
+	const extra = [d.pipe >= 1 && 'compiling shaders ' + ms(d.pipe), d.up >= 1 && 'uploads ' + ms(d.up), (d.newShaders >= 0.5 || d.newPipelines >= 0.5) && 'new shaders ' + Math.round(d.newShaders || 0) + '/s, pipelines ' + Math.round(d.newPipelines || 0) + '/s (compiled by Chrome)'].filter(Boolean).join(' · ');
+	// what the per-draw savings did this frame: clears that became part of the next pass, constant uploads that matched the last ones, draws that could not touch a pixel
+	const saved = [d.merged >= 1 && Math.round(d.merged) + ' clears folded', d.reused >= 1 && Math.round(d.reused) + ' constants reused', d.noop >= 1 && Math.round(d.noop) + ' empty draws skipped',
+		d.fxSkipped >= 1 && Math.round(d.fxSkipped) + ' draws left out (' + (d.skipFx || '').split(',').join(', ') + ')'].filter(Boolean).join(' · ');
+	// the draw distance and occlusion (left out: far or tiny, hidden behind others; sizes known: the share of the world's draws whose box is known, the others are drawn).
+	// chunkActive false: no draw of the frames since the last report had the game's matrices where expected, so nothing could be left out (say so: the numbers would mislead)
+	const dist = d.chunk && (d.chunk.dist > 0 || d.chunk.tiny > 0);
+	const chunks = !dist && !d.occl ? '' : d.chunkActive === false ? 'draw distance: not working here (the game\'s object positions were not found), nothing left out'
+		: [dist && (d.chunk.dist > 0 ? 'draw distance ' + d.chunk.dist + ' m' + (d.chunkAuto > 0 ? ' (aiming at ' + Math.round(1000 / d.chunkAuto) + ' fps)' : '') + (d.fastMove ? ', moving fast: the shortest' : '') + ' · ' : '') + Math.round(d.culled || 0) + ' far or tiny draws left out',
+			d.offScreen >= 0.5 && Math.round(d.offScreen) + ' behind the camera or off the screen (counted in the far ones)', d.occl && (d.occlOn ? Math.round(d.hidden || 0) + ' hidden behind others' : 'hidden ones: off here (' + (d.occlWhy || 'no depth yet') + ')'), d.sizedPct >= 0 && 'sizes known ' + d.sizedPct + ' %',
+			// why the world's draws that were drawn were kept (skinned, instanced, no position, other view, size unknown, near...): what could be left out next
+			d.kept && d.kept.length && 'kept: ' + d.kept.map((x) => Math.round(x[1]) + ' ' + x[0]).join(', ')].filter(Boolean).join(' · ');
+	// what the graphics side was handed per frame: render/compute passes, submits (each costs Chrome's GPU process a lot on a slow CPU) and their main reasons, data updates
+	// done as copies instead of submits, bind groups made, MB uploaded (textures and buffers streaming in)
+	const f1 = (x) => (x >= 10 ? Math.round(x) : Math.round(x * 10) / 10);
+	// the passes by what they are for: drawing, mipmaps (and how many were skipped: the picture had not changed), depth/float copies for shaders that read them, clears
+	const kinds = d.passDraw === undefined ? '' : [f1(d.passDraw) + ' drawing', d.mips >= 0.1 && f1(d.mips) + ' mipmap', d.passProxy >= 0.1 && f1(d.passProxy) + ' depth copies', d.passClear >= 0.1 && f1(d.passClear) + ' clears'].filter(Boolean).join(', ');
+	const handed = d.passes === undefined ? '' : 'per frame: ' + f1(d.passes) + ' passes' + (kinds ? ' (' + kinds + ')' : '') + (d.mipsSkipped >= 0.5 ? ' · ' + f1(d.mipsSkipped) + ' mipmap passes skipped' : '') + ' · ' + f1(d.submits) + ' submits' + (d.why && d.why.length ? ' (' + d.why.map((x) => x[0] + ' ' + f1(x[1])).join(', ') + ')' : '') +
+		(d.staged >= 0.1 ? ' · ' + f1(d.staged) + ' updates copied in place' : '') + (d.cpDef >= 0.1 ? ' (' + f1(d.cpDef) + ' held to the pass end, ' + f1(d.cpSplit || 0) + ' split a pass)' : '') + (d.rbReuse >= 0.1 ? ' · ' + f1(d.rbReuse) + ' read-backs reused' + (d.rbFirst >= 0.1 ? ', ' + f1(d.rbFirst) + ' new' : '') : '') + ' · ' + f1(d.bgs || 0) + ' bind groups made · ' + f1(d.mb || 0) + ' MB uploaded' + (d.cmds >= 1 ? ' · ' + Math.round(d.cmds) + ' game commands' : '') + (d.compQ >= 1 ? ' · ' + Math.round(d.compQ) + ' pipelines waiting to compile' : '') + (d.modWait >= 0.5 ? ' · ' + Math.round(d.modWait) + ' draws waiting for new shaders' : '') + ((d.made || 0) + (d.reusedRes || 0) >= 0.1 ? ' · textures and buffers: ' + f1(d.made || 0) + ' made, ' + f1(d.reusedRes || 0) + ' reused' : '');
+	// what the draws are (the shader effect: ped, vehicle_*, trees*, normal*... = buildings and props, im = blits and UI, ...) and the reflection cube map's share
+	const top = (d.top || []).filter((x) => x[1] >= 1).map((x) => x[0] + ' ' + Math.round(x[1])).join(' · ');
+	const uiLine = d.uiSkip >= 1 ? 'phone, sky light and water ripples (redrawn less often): ' + Math.round(d.uiDrawn || 0) + ' draws drawn, ' + Math.round(d.uiSkip) + ' skipped (kept from an earlier frame)' : '';
+	const refl = (d.refl || 0) + (d.reflSkip || 0) >= 1 ? 'reflections ' + Math.round(d.refl || 0) + ' drawn' + (d.reflSkip >= 1 ? ', ' + Math.round(d.reflSkip) + ' skipped (each face every ' + d.reflEvery + ' frames)' : '') : '';
+	// the graphics chip's own time for a sampled frame (timestamp queries), with the passes that took most
+	const chip = d.chip && d.chip.ms > 0 ? 'graphics chip: ' + ms(d.chip.ms) + ' of work a frame · ' + d.chip.top.filter((x) => x[1] >= 0.5).map((x) => x[0] + ' ' + ms(x[1])).join(' · ') : '';
+	// what the game sat waiting for while it sent nothing (wgpu_worker.js waitedOn): data read back from the GPU, occlusion results, fences answered by the GPU
+	const waits = d.waitRb === undefined ? '' : [d.waitRb >= 1 && 'read-backs ' + ms(d.waitRb) + (d.rbs >= 0.1 ? ' (' + (Math.round(d.rbs * 10) / 10) + ' a frame, ' + ms(d.rbMs || 0) + ' each)' : ''),
+		d.waitOcc >= 1 && 'occlusion results ' + ms(d.waitOcc), d.waitFence >= 1 && 'GPU fences ' + ms(d.waitFence)].filter(Boolean).join(' · ');
+	// the game's reads from the zip (io_worker.js ioStat): reads a second, MB a second, the wait per read (average, longest), unpacking of compressed files
+	const io = d.io && d.io.reads >= 0.5 ? 'zip: ' + Math.round(d.io.reads) + ' reads/s · ' + (Math.round(d.io.mb * 10) / 10) + ' MB/s · ' + ms(d.io.avgMs) + ' each, longest ' + ms(d.io.maxMs) +
+		(d.io.unpackMs >= 1 ? ' · unpacking compressed files ' + ms(d.io.unpackMs) + ' a second' : '') : '';
+	// the drawing passes by the effect of their first draw and their target, per frame (the most first): where the passes come from
+	// the people and traffic limit (io_worker.js popcycleBytes): whether the game has read its population table yet
+	const popW = typeof popWanted === 'string' ? popWanted : '', popI = typeof popInfo === 'object' ? popInfo : null;
+	const pop = popW ? (popI ? 'people and traffic: at most ' + popI.peds + ' people and ' + popI.cars + ' cars around you (' + popI.lines + ' lines of the population table capped)' : 'people and traffic: limit ' + popW + ' set, but the game has not read its population table from the zip yet') : '';
+	// the graphics side's time by part of the frame (wgpu_worker.js segTrack): per submit reason, ms a frame and what that part held
+	const segs = d.segs && d.segs.length ? 'graphics side by part: ' + d.segs.map((x) => x[0] + ' ' + ms(x[1]) + ' (' + f1(x[2]) + 'x, ' + f1(x[3]) + ' passes, ' + Math.round(x[4]) + ' draws, ' + Math.round(x[5]) + ' pipeline switches, ' + Math.round(x[6]) + ' bind groups' + (x[7] !== undefined ? ', ' + x[7].toFixed(2) + ' MB constants, ' + Math.round(x[8]) + ' vertex + ' + Math.round(x[9]) + ' index buffers, ' + Math.round(x[10]) + ' indirect, ' + Math.round(x[11]) + ' queries, ' + x[12].toFixed(2) + ' MB other uploads' : '') + (x[13] !== undefined ? ', ' + x[13].toFixed(2) + ' MB read back' : '') + ')').join(' · ') : '';
+	const rbBig = d.rbBig >= 0.01 ? 'largest read-back: ' + d.rbBig.toFixed(2) + ' MB' : '';
+	const passTop = d.passTop && d.passTop.length ? 'passes start with: ' + d.passTop.map((x) => x[0] + ' ' + (Math.round(x[1] * 10) / 10)).join(' · ') : '';
+	return ms(d.ms) + ' a frame · ' + Math.round(d.draws) + ' draws\nGPU busy ' + ms(gpu) + ' · translating ' + ms(work) + ' · waiting for the game ' + ms(d.idle) + (d.wait >= 0.5 ? ' · waiting for the GPU ' + ms(d.wait) : '') + (extra ? '\n' + extra : '') +
+		(top ? '\nmost drawn: ' + top : '') + (refl ? '\n' + refl : '') + (uiLine ? '\n' + uiLine : '') + (saved ? '\nsaved: ' + saved : '') + (chunks ? '\n' + chunks : '') + (handed ? '\n' + handed : '') + (passTop ? '\n' + passTop : '') + (segs ? '\n' + segs : '') + (rbBig ? '\n' + rbBig : '') + (waits ? '\nthe game waited for: ' + waits : '') + (io ? '\n' + io : '') + (pop ? '\n' + pop : '') + (chip ? '\n' + chip : '') + '\nslowest: ' + slowest;
+}
+// FPS counter, top left: off by default, the = key toggles it. The GPU worker counts presented frames and posts the rate twice a second on 'game-fps'. The key does not reach
+// the game (capture phase on window, before the input handlers; this build has debug key bindings).
+{
+	const el = document.getElementById('fps');
+	let on = false;
+	// the GPU worker times frames on the graphics chip (timestamp queries) only while the overlay is shown: told on each toggle, and again when a report says otherwise
+	const fpsCh = new BroadcastChannel('game-fps');
+	let lastIo = null;		// the io worker's reads from the zip (each second), shown with the GPU worker's next report
+	// the slowest report of the last minute, kept while the overlay is hidden too: a dip while driving is over before = can be pressed, so the overlay shows it afterwards
+	let worst = null;
+	const WORST_LINES = /^(\d+(\.\d)? ms a frame|GPU busy|compiling|uploads|new shaders|per frame|graphics side by part|zip|draw distance|people and traffic|slowest)/;
+	let benchText = '';		// the benchmark's progress or result, shown at the top while it runs and until the overlay is toggled
+	const benchShow = (text) => { benchText = text; el.style.display = 'block'; el.replaceChildren('BENCHMARK', Object.assign(document.createElement('small'), { textContent: text })); };
+	fpsCh.onmessage = (ev) => {
+		const d = ev.data;
+		if (d.benchProgress && d.benchProgress.auto) { const b = d.benchProgress; hud.textContent = 'Tuning for this Chromebook while you drive... ' + b.slot + '/' + b.of + ' (\\ shows the table afterwards)'; return; }		// the automatic run: a small line only
+		if (d.benchProgress) { const b = d.benchProgress; benchShow('\n' + b.slot + ' / ' + b.of + ': ' + b.label + ' · about ' + b.secondsLeft + ' s left\nKeep driving around the city until it is done.'); return; }
+		if (d.benchResult) {
+			stopDrive();
+			const rows = d.benchResult, base = rows[0], keep = {};
+			const fmt = (r) => r.label.padEnd(32) + (r.avgMs ? (1000 / r.avgMs).toFixed(1) + ' FPS' : '-').padStart(9) + (Math.round(r.avgMs) + ' ms').padStart(8) + ('worst ' + Math.round(r.worstMs) + ' ms').padStart(15) + (r.hitchesPerMin.toFixed(1) + ' hitches/min').padStart(18) + (r.baseAvgMs ? ('  ' + (r.baseAvgMs >= r.avgMs ? '+' : '') + Math.round((r.baseAvgMs / r.avgMs - 1) * 100) + ' % vs current right around it') : '');
+			// kept: an alternative at least 5 % faster on average that does not hitch more (or hitches clearly less at the same speed)
+			// each against the current settings measured right before and after it (r.baseAvgMs), or the overall ones from an older worker
+			for (const r of rows.slice(1)) {
+				const bm = r.baseAvgMs || base.avgMs, bh = r.baseAvgMs ? r.baseHitchesPerMin : base.hitchesPerMin;
+				if (r.param && r.frames > 30 && bm > 0 && ((r.avgMs < bm * 0.95 && r.hitchesPerMin <= bh * 1.1 + 0.5) || (r.avgMs < bm * 1.02 && r.hitchesPerMin < bh * 0.7 - 0.5))) keep[r.param[0]] = r.param[1];
+			}
+			// A single 10 s slot while driving is noisy (one setting measured -34 % in one run and +73 % in the next on an N100 Chromebook): a variant is switched on only once
+			// it has won in two runs (gta5-benchwins counts wins per parameter=value; a run where it does not win resets its count).
+			let saved = {}, wins = {};
+			const confirmed = [], pending = [];
+			try { saved = JSON.parse(localStorage.getItem('gta5-tuned') || '{}'); wins = JSON.parse(localStorage.getItem('gta5-benchwins') || '{}'); } catch (e) { /* none */ }
+			for (const r of rows.slice(1)) {
+				if (!r.param) continue;
+				const key = r.param[0] + '=' + r.param[1];
+				if (keep[r.param[0]] === r.param[1]) {
+					wins[key] = (wins[key] || 0) + 1;
+					if (wins[key] >= 2) { saved[r.param[0]] = r.param[1]; confirmed.push(r.label); delete wins[key]; } else pending.push(r.label);
+				} else delete wins[key];
+			}
+			try { localStorage.setItem('gta5-tuned', JSON.stringify(saved)); localStorage.setItem('gta5-benchwins', JSON.stringify(wins)); } catch (e) { /* not kept */ }
+			const kept = (confirmed.length ? 'Won twice, switched on from your next reload: ' + confirmed.join(', ') + '.' : 'Nothing has won twice yet: settings unchanged.') +
+				(pending.length ? '\nWon this run (switched on if it wins the next run too): ' + pending.join(', ') + '.' : '');
+			lastBench = rows.map(fmt).join('\n') + '\n' + kept;
+			if (d.auto) {		// the automatic run: a note at the bottom for 15 s; the table is copied with \\
+				hud.textContent = 'Tuning done. ' + (confirmed.length ? 'From your next reload: ' + confirmed.join(', ') + '.' : pending.length ? 'Promising (checked again next session): ' + pending.join(', ') + '.' : 'Your settings are already the fastest found.');
+				setTimeout(() => { if (/^Tuning done/.test(hud.textContent)) hud.textContent = ''; }, 15000);
+				return;
+			}
+			benchShow('\n' + rows.map(fmt).join('\n') + '\n\n' + kept + '\nReload the page to use it. (Press \\ again to copy this table; = hides it.)');
+			return;
+		}
+		if (d.io) { lastIo = d.io; lastIoRep = d.io; return; }
+		if (d.fps !== undefined && gameStarted) lastFrameT = performance.now();		// the freeze note (freezeText)
+		if (d.overlay !== undefined && d.overlay !== on) fpsCh.postMessage({ overlay: on });
+		d.io = lastIo;
+		const now = performance.now();
+		if (d.ms !== undefined && gameStarted && (!worst || d.ms > worst.d.ms || now - worst.t > 60000)) worst = { d, t: now };
+		if (!on || benchText) return;
+		if (d.ms === undefined) { el.textContent = Math.round(d.fps) + ' FPS'; return; }
+		let text = fpsDetail(d);
+		if (worst && worst.d !== d && worst.d.ms > d.ms * 1.3) {
+			const w = worst.d, lines = fpsDetail(w).split('\n').filter((l) => WORST_LINES.test(l));
+			text += '\n\nWORST MOMENT, ' + Math.round((now - worst.t) / 1000) + ' s ago: ' + Math.round(w.fps) + ' FPS\n' + lines.join('\n');
+		}
+		el.replaceChildren(Math.round(d.fps) + ' FPS', Object.assign(document.createElement('small'), { textContent: text }));
+	};
+	let lastBench = '';
+	// The benchmark's driver (the \ key): holds the accelerator and steers left and right in turns, reversing now and then to come off a wall, so the benchmark
+	// measures driving through the city without anyone at the keys. Any key the player presses hands the car back; the benchmark goes on.
+	let drive = 0, driveT0 = 0, driveKeys = new Set();
+	const driveSet = (code, down) => { if (!gameKey) return; gameKey(code, down); if (down) driveKeys.add(code); else driveKeys.delete(code); };
+	const stopDrive = () => { if (!drive) return; clearInterval(drive); drive = 0; for (const c of [...driveKeys]) driveSet(c, false); };
+	const startDrive = () => {
+		if (drive || !gameKey) return;
+		driveT0 = performance.now();
+		drive = setInterval(() => {
+			const t = (performance.now() - driveT0) / 1000, cycle = t % 15;
+			const reverse = cycle >= 13.5;		// 1.5 s back every 15 s
+			const steer = !reverse && (t % 4) >= 3.3 ? (Math.floor(t / 4) % 2 ? 'KeyD' : 'KeyA') : '';
+			driveSet('KeyW', !reverse); driveSet('KeyS', reverse);
+			driveSet('KeyA', steer === 'KeyA'); driveSet('KeyD', steer === 'KeyD');
+		}, 100);
+	};
+	addEventListener('keydown', (e) => { if (drive && e.isTrusted && e.code !== 'Backslash' && e.code !== 'Equal') stopDrive(); }, true);		// the player takes the car back
+	// the \ key: start the benchmark (or, once it is done, copy its table to paste somewhere)
+	addEventListener('keydown', (e) => {
+		if (!gameStarted || e.code !== 'Backslash' || e.ctrlKey || e.altKey || e.metaKey) return;
+		e.stopImmediatePropagation(); e.preventDefault();
+		if (e.repeat) return;
+		if (lastBench) { try { navigator.clipboard.writeText(lastBench); } catch (err) { /* no clipboard */ } benchShow('\n' + lastBench + '\n(copied; = hides it)'); return; }
+		if (benchText) return;		// running
+		benchShow('\nstarting... get in a car: it drives by itself for about 3 minutes (press any key to take over)');
+		fpsCh.postMessage({ benchStart: true });
+		startDrive();
+	}, true);
+	const isToggle = (e) => gameStarted && e.code === 'Equal' && !e.ctrlKey && !e.altKey && !e.metaKey;
+	addEventListener('keydown', (e) => {
+		if (!isToggle(e)) return;
+		e.stopImmediatePropagation(); e.preventDefault();
+		if (e.repeat) return;
+		on = !on;
+		if (lastBench) { benchText = ''; lastBench = ''; }		// the benchmark's table, once done, goes with the next toggle
+		fpsCh.postMessage({ overlay: on });
+		el.style.display = on ? 'block' : 'none';
+		if (on) el.textContent = '-- FPS';
+	}, { capture: true });
+	addEventListener('keyup', (e) => { if (isToggle(e)) { e.stopImmediatePropagation(); e.preventDefault(); } }, { capture: true });
+}
+const canvas = document.getElementById('canvas');
+// With ?log=1, log lines of the engine threads and the GPU worker arrive here (prejs.js / wgpu_worker.js post them on 'game-log' without blocking) and go to the dev server
+// in order, one POST at a time with whatever queued up meanwhile.
+if (remoteLog) {
+	const queue = [];
+	let sending = false;
+	const pump = async () => {
+		if (sending || !queue.length) return;
+		sending = true;
+		const body = queue.splice(0).join('\n');
+		try { await fetch('/log', { method: 'POST', body, keepalive: body.length < 60000 }); } catch (e) { /* server gone */ }
+		sending = false;
+		pump();
+	};
+	new BroadcastChannel('game-log').onmessage = (ev) => { queue.push(ev.data); if (queue.length > 20000) queue.splice(0, queue.length - 20000); pump(); };
+}
+// Release the io worker's exclusive storage handles as soon as this page goes away (a quick reload would otherwise find them locked and run without the store).
+addEventListener('pagehide', () => { try { new BroadcastChannel('game-io').postMessage('close'); } catch (e) {} });
+// ---- graphics presets --------------------------------------------------------------------------------------------------------------------------------------------
+// Chosen on the setup screen (remembered), or ?quality=fast|balanced|full. The engine settings are the ones the port's own low-memory profile uses (measured there in a
+// Node run at the world: the cascade shadow pass was a third of all draws, and a 4-core Chromebook's GPU worker spent ~110 us per draw), so Fast mostly cuts the number
+// of draws; the render scale cuts the pixels. Nothing here touches shader quality: its low setting selects shaders (win32_40_lq) this port has no translation of.
+// The lowest world the game's own settings allow: distance scaling, population density and variety, ped and vehicle detail at their minimum, no shadows (-shadowQuality=-1,
+// below the menu's lowest), the simplest reflections, particles and grass, quarter-size textures; and the post effects with a command-line switch at their lowest too
+// (-postFX=0: Normal, which also keeps the bokeh depth of field away: its geometry shader cannot be translated to WebGPU; water Normal; anisotropic filtering off).
+// The game's memory switches, on every preset (Full included): lowest texture quality and character/car variety. The "Complications" freeze in Michael's house was the
+// engine's resource memory full ("resource virtual 1265/1280 MB" in its own report): the mission's next models could not be loaded and the game waited for them for good.
+// ?variety=1 / ?texq=1 leave the game's own choice for one of them.
+const MEM_ARGS = () => [...(q.get('texq') === '1' ? [] : ['-textureQuality=0']), ...(q.get('variety') === '1' ? [] : ['-pedVariety=0', '-vehicleVariety=0'])];
+const LOW_ARGS = () => [...MEM_ARGS(), '-shadowQuality=' + (q.get('shadows') === '1' ? 0 : -1), '-reflectionQuality=0', '-particleQuality=0',
+	'-grassQuality=0', '-cityDensity=0', '-lodScale=0', '-pedLodBias=0', '-vehicleLodBias=0', '-postFX=0', '-waterQuality=0', '-anisotropicQualityLevel=0'];
+// Fastest, Fast and Balanced differ only in resolution: the same lowest world, effects off (EFFECTS_OFF) and reflections redrawn every 30th frame (wgpu_worker.js REFLECT_EVERY).
+// On a 4-thread Chromebook (Intel N100) the frame time is set mostly by the number of draws (~1,100 at the lowest settings), not by pixels: resolution buys some frames, not all.
+// Fast and Balanced are Fastest with a sharper picture and blood on people (the page's choice: every speed setting of Fastest on all three low presets).
+// The in-game benchmark on an N100 Chromebook (14.7 fps, 57 hitches/min with them on): hidden-object culling off 19.1 fps, the new-shader budget off 19.4 fps and
+// 26 hitches/min, off-screen culling off 17.0 fps: all three cost more than they saved there, so the low presets leave them off.
+// Benchmark round 2 on the N100 Chromebook, each against the current settings right around it: compile spacing at speed 60 (was 30) +49 % and hitches 96 -> 7.5 a
+// minute, read-backs every 8th frame (was 4th) +33 %, phone/map/sky pictures every 6th frame (was 3rd/4th) +24 %.
+// Seeing the road ahead: a 100 m draw distance, never below 40 m (it was 60 and 20: at speed 15 m, too late to steer). Off-screen culling back on: it won the last
+// two benchmark runs (+73 %, +109 %), and with the longer distance more of what is in range is off to the sides.
+// Benchmark: read-backs every 16th frame and the phone/map/sky pictures every 12th won two runs in a row on an N100 Chromebook (and three of the last four).
+// (read-backs every 32nd frame: +105 % in the next city run; fewer read-backs won at every step, 4 -> 8 -> 16 -> 32)
+const LOW_SPEED = { texBudget: 4, fastGap: 240, aheadWait: 300, mods: 0, probes: 12, speedCull: true, pop: '2,4', rbEvery: 32, compiles: 1, frustum: true, boxKb: 1024, ui: 12, args: LOW_ARGS, reflect: 60, effectsOff: true, chunk: '100,10,40', occl: false, fpsGoal: 50, aheadPlay: 0 };
+const SKIP_LOW = 'grass,trees_lod,trees_camera_aligned,cable,decal_dirt,decal_glue,decal_shadow_only,vehicle_interior,vehicle_dash,vehicle_badges,vehicle_decal,clouds,ptfx_trail,vfx_decal';
+const LOW_ABOUT = 'at most 2 passers-by and 4 traffic cars around you (mission characters and cars are not affected), no grass, no far-away (still) trees, no power cables, dirt decals, clouds, tyre trails, car interiors (seats, dashboards) or decals on cars, the lowest world and effects; buildings and props drawn within 100 m of you (down to 40 m while the game is slow or you move fast, more when there is room), small things only up close (car wheels too), nothing that is hidden behind a building or a hill or behind the camera. People and cars are always drawn.';
+const QUALITY = {
+	potato: Object.assign({}, LOW_SPEED, { label: 'Potato', scale: 0.5, cap: [426, 240], pop: '0,1', chunk: '30,15,15', compiles: 1, mods: 0, waterDist: 60,
+		skipFx: SKIP_LOW + ',ped_decal,ptfx,rmptfx,ptxgpu,cpv_only,decal,normal_decal,spec_decal,normal_spec_decal,reflect_decal,normal_reflect_decal,spec_reflect_decal,radar',
+		about: '240p (426x240), no passers-by and 1 traffic car (story characters, mission cars and the police still appear), the minimap without its map picture (blips, waypoint and route stay), buildings and props within 30 m (15 m while slow or moving fast), no particles (smoke, dust, sparks), no blood, no decals (road markings, stains, bullet holes), the water surface only within 60 m, no vertex-coloured background meshes; otherwise the same as Fastest. Everything left out that can be without breaking the game: for the most frames on an Intel N100 Chromebook.' }),
+	fastest: Object.assign({}, LOW_SPEED, { label: 'Fastest', scale: 0.5, cap: [640, 360], skipFx: SKIP_LOW + ',ped_decal',
+		about: '360p (640x360), sharpened up to your screen, no blood on people; ' + LOW_ABOUT + ' For the weakest graphics chips, such as an Intel N100 Chromebook.' }),
+	fast: Object.assign({}, LOW_SPEED, { label: 'Fast', scale: 0.75, cap: [854, 480], skipFx: SKIP_LOW,
+		about: '480p (854x480), sharpened up to your screen, blood on people; otherwise the same as Fastest: ' + LOW_ABOUT }),
+	balanced: Object.assign({}, LOW_SPEED, { label: 'Balanced', scale: 0.75, cap: [960, 540], skipFx: SKIP_LOW,
+		about: '540p at most (960x540), blood on people; otherwise the same as Fastest: ' + LOW_ABOUT + ' For Chromebooks and laptops.' }),
+	full: { label: 'Full', scale: 1, cap: [3840, 2160], args: MEM_ARGS, reflect: 1, effectsOff: false, chunk: '0', occl: false,
+		about: 'Native resolution and the game\'s own settings (effects the other presets turned off come back). For gaming PCs.' },
+};
+// The device's default: Fastest on a Chromebook or with 4 or fewer CPU threads (an N100 Chromebook: 15 fps on Fastest, Chrome's GPU process the limit; the low-memory
+// profile, 4 GB or less, always runs Fast), Full otherwise
+const QUALITY_DEFAULT = /\bCrOS\b/.test(navigator.userAgent) || navigator.hardwareConcurrency <= 4 || (navigator.deviceMemory && navigator.deviceMemory <= 4) ? 'fastest' : 'full';		// (Potato leaves out particles: explosions, muzzle flashes, fire - opt-in only)
+let quality = QUALITY[q.get('quality')] ? q.get('quality') : (() => { try { const v = localStorage.getItem('gta5-quality'); return QUALITY[v] ? v : QUALITY_DEFAULT; } catch (e) { return QUALITY_DEFAULT; } })();
+// Low-memory profile (?low=1 forces it, ?low=0 forbids it; default: navigator.deviceMemory <= 4, which browsers report as 4 for 4 GB and less)
+const isLowMemory = () => { const v = q.get('low'); return v === '1' || (v !== '0' && !!navigator.deviceMemory && navigator.deviceMemory <= 4); };
+// The game's screen effects that have no command-line switch, turned off in its own settings file (the one the game writes to /userdata/Documents, kept in IndexedDB
+// 'gta5-userdata' by io_worker.js) before the engine reads it: only values of elements that are there are changed, the originals are kept aside ('page:settings-original',
+// a key the game never sees) and Full puts them back. Nothing happens before the game has written its settings file (its first start).
+const EFFECTS_OFF = { SSAO: '0', PostFX: '0', DoF: 'false', MotionBlurStrength: '0.000000', FXAA_Enabled: 'false', TXAA_Enabled: 'false', MSAA: '0', MSAAFragments: '0', MSAAQuality: '0',
+	ReflectionMSAA: '0', Lighting_FogVolumes: 'false', Reflection_MipBlur: 'false', Shadow_SoftShadows: '0', Shadow_ParticleShadows: 'false', Shadow_LongShadows: 'false',
+	UltraShadows_Enabled: 'false', AnisotropicFiltering: '0', Tessellation: '0', WaterQuality: '0', HdStreamingInFlight: 'false', MaxLodScale: '0.000000', Shader_SSA: 'false' };
+function tuneGameSettings(off) {
+	const elRe = (name) => new RegExp('(<' + name + '\\s+value=")([^"]*)(")');
+	const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+	const work = (async () => {
+		if (typeof indexedDB === 'undefined') return 'no IndexedDB';
+		const open = indexedDB.open('gta5-userdata', 1);
+		open.onupgradeneeded = () => open.result.createObjectStore('files');
+		const db = await req(open);
+		try {
+			const store = () => db.transaction('files', 'readwrite').objectStore('files');
+			const keys = await req(store().getAllKeys());
+			const key = keys.find((k) => typeof k === 'string' && /^\/userdata\/.*\/settings\.xml$/i.test(k));
+			if (!key) return 'no settings file yet (the game writes it on its first start)';
+			const rec = await req(store().get(key)), backup = await req(store().get('page:settings-original'));
+			if (!rec || !rec.data) return 'settings file empty';
+			let text = new TextDecoder().decode(rec.data);
+			const changed = [];
+			if (off) {
+				const orig = backup && backup.values ? backup.values : {};
+				for (const [name, v] of Object.entries(EFFECTS_OFF)) {
+					text = text.replace(elRe(name), (m, a, cur, c) => { if (cur === v) return m; if (!(name in orig)) orig[name] = cur; changed.push(name); return a + v + c; });
+				}
+				if (!changed.length) return 'effects already off';
+				await req(store().put({ values: orig }, 'page:settings-original'));
+			} else {
+				if (!backup || !backup.values) return 'nothing to restore';
+				for (const [name, v] of Object.entries(backup.values)) text = text.replace(elRe(name), (m, a, cur, c) => { if (cur !== v) changed.push(name); return a + v + c; });
+				await req(store().delete('page:settings-original'));
+				if (!changed.length) return 'settings already as they were';
+			}
+			await req(store().put({ data: new TextEncoder().encode(text), mtime: rec.mtime }, key));
+			return (off ? 'turned off in ' : 'put back in ') + key + ': ' + changed.join(', ');
+		} finally { db.close(); }
+	})();
+	// never holds the start up for long: a blocked or broken IndexedDB only costs the effects
+	return Promise.race([work, new Promise((res) => setTimeout(() => res('timed out'), 3000))]).catch((e) => 'failed: ' + (e && e.message || e));
+}
+let lowMemory = false;		// set in startEngine (module scope: the ?mem readout also needs it)
+let startSize = [1280, 720], wantSize = null;		// set in startEngine (module scope: installInput uses them)
+// The engine itself: `local` is what loader.js needs to read the game from the player's folder (see prepareFolder).
+function startEngine(local) {
+	const offscreen = canvas.transferControlToOffscreen();
+	// Low-memory profile (?low=1 forces it, ?low=0 forbids it; default: navigator.deviceMemory <= 4, which browsers report as 4 for 4 GB and less):
+	// every engine thread is a Web Worker of ~20 MB and the engine sizes its thread count from the core count, so pretend to have 2 cores (54 threads
+	// instead of 80-116); quarter the texture memory (texture quality 0 = top mip skipped on the GPU), no network stack, and the minimum ped/vehicle
+	// variety, city density, LOD and quality settings: measured in a Node run at the world, GPU memory 1.16 GB -> 0.5 GB and streamed assets 1.38 GB -> 0.95 GB.
+	// Shadows off (-shadowQuality=-1, engine level 0 below the menu's lowest; SettingsManager.cpp, wasm): the cascade shadow pass was a third of all draws (Node, 1366x600:
+	// 600-900 of 1,300-2,900 per frame), and a 4-core Chromebook spent ~110 us per draw. ?shadows=1 keeps them at the lowest level.
+	lowMemory = isLowMemory();
+	// The graphics preset (setup screen; ?quality=fast|balanced|full). The low-memory profile is Fast with its memory limits.
+	const preset = QUALITY[lowMemory ? 'fast' : quality];
+	// ?lowargs=0: the preset without the engine's lowest-world switches (only shadows stay off): to tell whether one of them is what a mission gets stuck on
+	// ("Complications", the stairs: 8 streaming requests never issued)
+	const QUALITY_ARGS = q.get('lowargs') === '0' ? ['-shadowQuality=-1', ...MEM_ARGS()] : lowMemory ? LOW_ARGS() : preset.args();
+	// Fewer engine threads on a CPU with 4 or fewer: the engine sizes its worker pools from the core count, and on a Chromebook those threads compete with the main
+	// thread and the GPU worker, which set the frame rate (in the low-memory profile, 2 cores = 54 threads instead of 80-116, ~20 MB each)
+	// On a 4-thread CPU (Intel N100) the engine gets 2 cores whatever the preset: its job threads then leave the other two to the GPU worker, the GPU process and the page.
+	const cores = +(q.get('cores') || 0) || (lowMemory || navigator.hardwareConcurrency <= 4 ? 2 : navigator.hardwareConcurrency);
+	if (lowMemory) hud.textContent = 'Low-memory device (' + (navigator.deviceMemory || '?') + ' GB reported): close other tabs. If the tab shows "Aw, Snap!" or SIGILL it ran out of memory.';
+	postLog('[page env] ' + JSON.stringify({ deviceMemory: navigator.deviceMemory, cores: navigator.hardwareConcurrency, usingCores: cores, low: lowMemory, quality: preset.label, isolated: crossOriginIsolated, ua: navigator.userAgent.slice(0, 120), screen: screen.width + 'x' + screen.height + '@' + devicePixelRatio }));
+	// Back buffer = the browser window in device pixels times the preset's scale (Full: native resolution), following window resizes live (see installInput); the canvas
+	// is stretched to the window. ?scale=0.75 sets the scale, ?fixed=1 keeps the start-up size whatever the window does, ?res=1920x1080 forces a size. Even numbers, at
+	// most the preset's cap (3840x2160 for Full; 2560x1440 in the low-memory profile: screen-sized render targets dominate GPU memory).
+	wantSize = () => {
+		const forced = /^(\d+)x(\d+)$/.exec(q.get('res') || '');
+		if (forced) return [+forced[1], +forced[2]];
+		const sc = Math.max(0.25, Math.min(2, +(q.get('scale') || preset.scale)));
+		let w = innerWidth * devicePixelRatio * sc, h = innerHeight * devicePixelRatio * sc;
+		const cap = lowMemory ? [Math.min(2560, preset.cap[0]), Math.min(1440, preset.cap[1])] : preset.cap, k = Math.min(1, cap[0] / w, cap[1] / h);
+		w *= k; h *= k;
+		const up = Math.max(1, 320 / w, 180 / h);		// at least 320x180, keeping the window's shape
+		return [Math.round(w * up / 2) * 2, Math.round(h * up / 2) * 2];
+	};
+	startSize = wantSize();
+	// Script and replay channels: ~87 % of all log lines in play (the scripts print leaderboard and status lines every few frames). Below warning they are off: formatting, the
+	// log transport and the dev server's log file cost the main thread for nothing. ?verbose=1 keeps everything.
+	const LOG_ARGS = q.get('verbose') ? [] : ['-Script_all=warning', '-replay_all=warning'];
+	// -fastscriptcore: the script interpreter's production core (scrThread::Run static). Without it this build runs the debugging core, which looks up two breakpoint tables
+	// for every script instruction (scrThread::Run was ~8 % of the main thread).
+	const ENGINE_ARGS = ['-fastscriptcore'];
+	// Chrome on Windows rounds every wait with a timeout (Atomics.wait: the engine's sleeps, its 1 ms event waits, the frame limiter, the yields of its spin loops) up to the OS
+	// timer tick, 15.6 ms, unless the renderer process has a timer below 16 ms pending, which switches the process to a fine tick (measured: a 1 ms wait takes 15.5 ms; with
+	// this timer 2.1 ms, a 4 ms wait 5.0 ms). The game has no such timer, so every short sleep cost a whole tick: the limiter held a 60 fps cap to 37 fps and the visibility
+	// wait added 15 ms to a frame. An empty callback; nothing else on this thread runs while the game plays. Only on Windows: elsewhere it only wakes the page for nothing.
+	if (/Windows/.test(navigator.userAgent)) setInterval(() => {}, 1);
+	popWanted = q.get('pop') !== null ? (q.get('pop') === '0' ? '' : q.get('pop')) : preset.pop || '';
+	const worker = new Worker(BASE + '/loader.js');
+	worker.onmessage = (ev) => {
+		if (ev.data.hud) hud.textContent = ev.data.hud;
+		if (ev.data.input) installInput(ev.data.input.memory, ev.data.input.block);
+		if (ev.data.audio) { audioPending = ev.data.audio; tryStartAudio(); }
+	};
+	worker.onerror = (e) => { hud.textContent = 'worker error: ' + e.message; };
+	worker.postMessage({
+		canvas: offscreen,
+		base: BASE,
+		local,		// the player's folder: loader.js reads game.wasm, the data and the shaders from these Files instead of the host
+		args: ['-rootdir=/game/', ...(q.get('nogpu') ? [] : ['-wgpu']), '-nodisplaycalibration', '-noSocialClub', '-pc:nosocialclub', ...(q.get('newgame') === '1' ? ['-noautoload'] : []), '-nonetwork', '-output', '-width=' + startSize[0], '-height=' + startSize[1], '-forceResolution', ...LOG_ARGS, ...ENGINE_ARGS, '-frameLimit=' + (q.get('fps') === '30' ? 2 : q.get('fps') === '0' ? 0 : 1),		// the game's own limiter: VSync 2 (its default) = 30 fps; 1 = 60 fps; ?fps=0 uncapped (diagnostics). Story Mode continues from the newest savegame (the engine skips that for Sandbox Mode); ?newgame=1 (-noautoload) starts it from the Prologue instead
+			...(cores <= 2 ? ['-numCores=' + cores] : []), ...QUALITY_ARGS, ...(q.get('args') || '').split(',').filter(Boolean)],
+		shotEvery: +(q.get('shot') || 0),
+		shotRt: q.get('shotrt') === '1',		// ?shotrt=1 (with ?shot=N): every render target of one frame after the world is shown to the dev server's shots/ (wgpu_worker.js)
+		noHints: q.get('nohints') === '1',		// ?nohints=1: do not fetch the streamer's queued reads ahead (io_worker.js drainHints; diagnostics)
+		noPack: q.get('nopack') === '1',		// ?nopack=1: fetch shaders one by one, not from the shader packs (wgpu_worker.js; diagnostics)
+		nanSafe: q.get('nansafe') || '',		// ?nansafe=1/0: D3D's NaN rules in the shaders forced on/off (wgpu_worker.js d3dNanRules)
+		nanHunt: q.get('nanhunt') === '1',		// ?nanhunt=1: name the first draw that writes NaN (white areas), top right
+		gpuLimits: q.get('limits') || '',		// ?limits=maxSampledTexturesPerShaderStage:16,... : request a smaller GPU device than the adapter offers (reproduces a weaker device's limits; wgpu_worker.js)
+		keepThreads: (q.get('keep') || '').split(',').reduce((m, g) => m | ({ replay: 1, net: 2, bink: 4, idle: 8 }[g] || 0), 0),		// ?keep=replay,net,bink,idle: start those thread groups (diagnostics)
+		cores,
+		noStore: !!(q.get('nocache') || q.get('nosw')),
+		fullConsole: !!q.get('console'),
+		remoteLog,		// ?log=1 (above): loader.js passes it on to the engine threads and the GPU and io workers
+		trace: !!q.get('trace'),		// ?trace=1: log every engine file request (io_worker.js)
+		slots: +(q.get('slots') || 0),		// ?slots=N: frames in flight of the GPU worker (diagnostics)
+		syncPipelines: !!q.get('syncpipelines'),		// ?syncpipelines=1: the GPU worker compiles pipelines synchronously (no draws skipped while one compiles)
+		record: !!q.get('record'),		// ?record=1: log the boot read set (io_worker.js), for record_bootset.py
+		lowMemory,
+		// Fast and Fastest run the low-memory profile's settings: the GPU worker compiles ahead the pipelines recorded with them (pipelines_low.json, 223 KB: no shadow
+		// pipelines), not the full set (359 KB), much of which these settings never draw; compiling those competed with the game for the CPU in the first minutes of a session
+		lowSeed: lowMemory || preset.args === LOW_ARGS,
+		// the environment cube map (reflections on cars, glass and water) redrawn every n-th frame per face (wgpu_worker.js REFLECT_EVERY): ~180 draws a frame saved at most;
+		// ?reflect=n sets it (1: every frame)
+		reflect: Math.max(1, +(q.get('reflect') || 0) || preset.reflect || 1),
+		// the draw distance (wgpu_worker.js CHUNK): buildings and props whose nearest part is farther than this many metres are not drawn, nor ones smaller than the second
+		// number (thousandths) of their distance; ?chunk=0 turns it off, ?chunk=150,5 sets it
+		chunk: q.get('chunk') !== null ? q.get('chunk') : preset.chunk || '0',
+		// occlusion (wgpu_worker.js OCCL): what an earlier frame's depth shows hidden behind other things is not drawn; ?occl=0 / ?occl=1 turns it off / on
+		occl: q.get('occl') !== null ? q.get('occl') === '1' : !!preset.occl,
+		// shader effects left out altogether (wgpu_worker.js SKIP_FX, by effect-name prefix): Fastest drops all grass, the far (LOD, billboard) trees that never move, power cables, dirt/glue/shadow decals and blood or dirt on people; ?skipfx= sets the list, ?skipfx=none drops nothing
+		pop: popWanted,
+		rbEvery: +(q.get('rbevery') || preset.rbEvery || 1),
+		compiles: q.get('compiles') !== null ? +q.get('compiles') : preset.compiles || 0,
+		speedCull: q.get('speedcull') !== null ? q.get('speedcull') === '1' : !!preset.speedCull,		// ?speedcull=0: the same draw distance at any speed
+		frustum: q.get('frustum') !== null ? q.get('frustum') === '1' : !!preset.frustum,		// ?frustum=0: draw what is behind the camera or off the screen
+		boxKb: +(q.get('boxkb') || preset.boxKb || 0),
+		ui: +(q.get('ui') || preset.ui || 1),
+		probes: +(q.get('probes') || preset.probes || 1),
+		mods: q.get('mods') !== null ? +q.get('mods') : preset.mods || 0,
+		waterDist: +(q.get('waterdist') || preset.waterDist || 0),
+		fastGap: q.get('fastgap') !== null ? +q.get('fastgap') : preset.fastGap || 0,		// ?fastgap=0: compile as usual while moving fast
+		pool: q.get('pool') === '0' ? '0' : '',
+		texBudget: q.get('texbudget') !== null ? +q.get('texbudget') : preset.texBudget || 0,		// ?texbudget=0: every texture made at once
+		autoBench: quality !== 'full' && q.get('autobench') !== '0',		// the benchmark runs by itself once a session while driving (?autobench=0: never)		// ?pool=0: no reuse of freed textures and buffers (wgpu_worker.js POOL_ON)
+		outW: Math.min(1920, Math.round(innerWidth * devicePixelRatio)), outH: Math.min(1080, Math.round(innerHeight * devicePixelRatio)),		// the screen: the frame is scaled up to it and sharpened (wgpu_worker.js UPSCALE)
+		upscale: q.get('upscale') !== '0',
+		ioMb: +(q.get('iomb') || 0),		// ?iomb=N: the game reads at most N MB a second from the zip once playing (opt-in)
+		cap: q.get('cap') !== null ? +q.get('cap') : +((document.getElementById('fpscap') || {}).value || 0),		// the frame rate choice (?cap=0: none)		// ?waterdist=0: the water's surface to the horizon
+		aheadWait: q.get('aheadwait') !== null ? +q.get('aheadwait') : preset.aheadWait || 0,		// ?aheadwait=0: play as soon as the first view is ready		// ?mods=0: every new shader prepared at once		// ?probes=1: the sky's light and the water's ripples every frame		// ?ui=1: the phone and other interface pictures redrawn every frame		// ?compiles=0: no limit on pipelines compiling at once		// ?rbevery=1: every read-back fetched fresh		// ?pop=2,4: at most 2 passers-by and 4 traffic cars (io_worker.js popcycle.dat); ?pop=0 the game's own numbers
+		skipFx: q.get('skipfx') !== null ? (q.get('skipfx') === 'none' ? '' : q.get('skipfx')) : preset.skipFx || '',
+		// the draw distance follows the frame rate (wgpu_worker.js CHUNK_AUTO): the target frame time in ms; ?fpsgoal=0 keeps it fixed, ?fpsgoal=45 aims at 45 fps
+		chunkAuto: ((g) => (g > 0 ? 1000 / g : 0))(q.get('fpsgoal') !== null ? +q.get('fpsgoal') : preset.fpsGoal || 0),
+		// pipelines compiled ahead while you play (wgpu_worker.js AHEAD_PLAY): none on Fast and Fastest, where the CPU is needed for the frame; ?aheadplay=N sets it
+		aheadPlay: q.get('aheadplay') !== null ? +q.get('aheadplay') : preset.aheadPlay !== undefined ? preset.aheadPlay : 1,
+	}, [offscreen]);
+	// ?mem=1 (diagnostics, needs ?log=1): performance.measureUserAgentSpecificMemory() every 15 s (needs cross-origin isolation), posted to the dev server's log.
+	if (remoteLog && (q.get('mem') || lowMemory) && performance.measureUserAgentSpecificMemory) {		// with ?log=1 on by default in the low-memory profile: the last reading before a crash/stall is in the log
+		const report = async () => {
+			try {
+				const r = await performance.measureUserAgentSpecificMemory();
+				const rows = r.breakdown.filter((b) => b.bytes > 1e6).map((b) => (b.bytes / 1048576 | 0) + ' MB ' + (b.types || []).join('+') + ' ' + (b.attribution || []).map((a) => (a.url || '').split('/').pop() + '/' + (a.scope || '')).join(','));
+				postLog('[page mem] total ' + (r.bytes / 1048576 | 0) + ' MB; ' + rows.join(' | '));
+			} catch (e) { postLog('[page mem] failed: ' + e); }
+			setTimeout(report, 15000);
+		};
+		setTimeout(report, 15000);
+	}
+}
+
+// ---- audio: the engine mixer writes into a ring in shared memory (platform/audio/browser_audio_wasm.cpp); an AudioWorklet plays it -------------------
+// Browsers only allow audio after a user gesture: the context is created on the first click/key press (the click that picked the game folder counts).
+// The worklet's script is the build's audio-worklet.js from the player's folder (a blob URL set by startGame; without it the game plays silently).
+let audioPending = null, audioGesture = false, audioStarted = false, audioWorkletUrl = null;
+function tryStartAudio() {
+	if (!audioPending || !audioGesture || audioStarted) return;
+	if (!audioWorkletUrl) { postLog('[page] no audio-worklet.js in the folder: no sound'); return; }
+	audioStarted = true;
+	(async () => {
+		try {
+			// a larger output buffer on the low presets ('playback': tens of ms more latency): with 'interactive' (~10 ms) any hitch of the game's threads on a 4-thread
+			// Chromebook was heard as crackles and gaps. ?audio=interactive brings the small buffer back.
+			const latencyHint = q.get('audio') || (quality !== 'full' ? 'playback' : 'interactive');
+			const ctx = new AudioContext({ sampleRate: 48000, latencyHint });
+			await ctx.audioWorklet.addModule(audioWorkletUrl);
+			const node = new AudioWorkletNode(ctx, 'game-audio', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: audioPending });
+			node.connect(ctx.destination);
+			await ctx.resume();
+			addEventListener('pointerdown', () => ctx.resume());
+			addEventListener('keydown', () => ctx.resume());
+			if (q.get('mem')) {		// diagnostics: ring state every 5 s
+				const hdr = new Int32Array(audioPending.memory.buffer, audioPending.ring, 8);
+				setInterval(() => postLog('[page audio] state ' + ctx.state + ', frames written ' + (hdr[0] >>> 0) + ', read ' + (hdr[1] >>> 0) + ', fill ' + (((hdr[0] - hdr[1]) >>> 0)) + ', worklet calls ' + (hdr[3] >>> 0) + ', peak ' + (Atomics.exchange(hdr, 4, 0) / 1e6).toFixed(3)), 5000);
+			}
+			postLog('[page] audio started: ' + ctx.sampleRate + ' Hz, base latency ' + ctx.baseLatency);
+		} catch (e) { audioStarted = false; postLog('[page] audio failed: ' + e); }
+	})();
+}
+for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => { audioGesture = true; tryStartAudio(); }, { capture: true });
+
+// ---- input: DOM events -> the engine's input block in shared memory (platform/input/browser_input_wasm.cpp) ------------------------
+// Layout of WasmInputBlock: 256 key bytes, then int32 words: mouseX, mouseY, dX, dY, dZ, buttons, focus, locked, textHead, textTail, text[64] (uint16).
+const VK = {
+	Backspace: 0x08, Tab: 0x09, Enter: 0x0D, NumpadEnter: 0xFD, Pause: 0x13, CapsLock: 0x14, Escape: 0x1B, Space: 0x20, PageUp: 0x21, PageDown: 0x22,
+	End: 0x23, Home: 0x24, ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28, PrintScreen: 0x2C, Insert: 0x2D, Delete: 0x2E,
+	MetaLeft: 0x5B, MetaRight: 0x5C, ContextMenu: 0x5D, NumpadMultiply: 0x6A, NumpadAdd: 0x6B, NumpadSubtract: 0x6D, NumpadDecimal: 0x6E, NumpadDivide: 0x6F,
+	NumLock: 0x90, ScrollLock: 0x91, ShiftLeft: 0xA0, ShiftRight: 0xA1, ControlLeft: 0xA2, ControlRight: 0xA3, AltLeft: 0xA4, AltRight: 0xA5,
+	Semicolon: 0xBA, Equal: 0xBB, Comma: 0xBC, Minus: 0xBD, Period: 0xBE, Slash: 0xBF, Backquote: 0xC0, BracketLeft: 0xDB, Backslash: 0xDC, BracketRight: 0xDD,
+	Quote: 0xDE, IntlBackslash: 0xE2,
+};
+for (let i = 0; i < 10; i++) { VK['Digit' + i] = 0x30 + i; VK['Numpad' + i] = 0x60 + i; }
+for (let i = 0; i < 26; i++) VK['Key' + String.fromCharCode(65 + i)] = 0x41 + i;
+for (let i = 1; i <= 24; i++) VK['F' + i] = 0x6F + i;
+
+// ?dbg=1: draw isolation for hunting rendering artifacts. The GPU worker runs only the first N draws of each frame (N in the input block, -1 = all) and
+// reports the pipeline of the last one it ran. Find the smallest N at which the artifact appears: that draw paints it. F1/F2: N -1/+1, F3/F4: N -25/+25,
+// F5: back to all draws, F6: write the current draw to the server log (the log is what to send).
+function installDebugPanel(memory, block) {
+	const dbg = new Int32Array(memory.buffer, block + 424, 2);
+	const panel = document.createElement('div');
+	panel.style.cssText = 'position:fixed;left:0;top:0;right:0;background:#000c;color:#8f8;font:12px monospace;padding:4px 8px;z-index:9;white-space:pre-wrap;pointer-events:none';
+	document.body.appendChild(panel);
+	let last = '', total = 0;
+	new BroadcastChannel('game-debug').onmessage = (ev) => { last = ev.data.last; total = ev.data.total; render(); };
+	const render = () => { const n = Atomics.load(dbg, 0); panel.textContent = 'DRAW ISOLATION  limit ' + (n < 0 ? 'off (all)' : n) + ' of ' + total + ' draws/frame   [F1 -1  F2 +1  F3 -25  F4 +25  F5 all  F6 log]\nlast draw run: ' + (last || '-'); };
+	addEventListener('keydown', (e) => {
+		const step = { F1: -1, F2: 1, F3: -25, F4: 25 }[e.code];
+		if (step !== undefined) {
+			const n = Atomics.load(dbg, 0);
+			Atomics.store(dbg, 0, Math.max(0, Math.min(total, (n < 0 ? total : n) + step)));
+			e.preventDefault(); render();
+		} else if (e.code === 'F5' && !e.ctrlKey) { Atomics.store(dbg, 0, -1); e.preventDefault(); render(); }
+		else if (e.code === 'F6') { postLog('[debug draw] limit ' + Atomics.load(dbg, 0) + ' of ' + total + ' | ' + last); e.preventDefault(); }
+	}, { capture: true });
+	render();
+}
+
+function installInput(memory, block) {
+	if (q.get('dbg')) installDebugPanel(memory, block);
+	const keys = new Uint8Array(memory.buffer, block, 256);
+	const w = new Int32Array(memory.buffer, block + 256, 10);
+	const U16 = new Uint16Array(memory.buffer, block + 256 + 40, 64);
+	const MX = 0, MY = 1, DX = 2, DY = 3, DZ = 4, BTN = 5, FOCUS = 6, LOCKED = 7, HEAD = 8, TAIL = 9;
+	let W = startSize[0], H = startSize[1];		// back buffer size in device pixels (mouse clamping); updated when the window is resized
+	const ext = new Int32Array(memory.buffer, block + 424, 4);		// dbgDrawLimit, dbgFrameDraws, winW, winH
+	startModeWord = new Int32Array(memory.buffer, block + 440, 1);		// startMode (the start menu above)
+	if (startMode) Atomics.store(startModeWord, 0, startMode);
+	Atomics.store(ext, 2, W); Atomics.store(ext, 3, H);
+	if (!q.get('fixed')) {
+		let timer = 0;
+		addEventListener('resize', () => {
+			clearTimeout(timer);
+			timer = setTimeout(() => {
+				const [w, h] = wantSize();
+				if (w === W && h === H) return;
+				W = w; H = h;
+				Atomics.store(ext, 2, w); Atomics.store(ext, 3, h);
+				trace('window resized: back buffer ' + w + 'x' + h);
+				try { new BroadcastChannel('game-fps').postMessage({ display: [Math.min(1920, Math.round(innerWidth * devicePixelRatio)), Math.min(1080, Math.round(innerHeight * devicePixelRatio))] }); } catch (e) { /* the old size */ }		// the upscaled canvas follows the window
+			}, 150);
+		});
+	}
+	Atomics.store(w, FOCUS, document.hasFocus() ? 1 : 0);
+	Atomics.store(w, MX, W >> 1);
+	Atomics.store(w, MY, H >> 1);
+
+	// Input tracing: the first events the page sees and where they go (POST /log), so a session that loses its keyboard says at which stage
+	let traced = 0;
+	const trace = (msg) => { if (traced < 80) { traced++; postLog('[page input] ' + msg); } };
+	const passThrough = (e) => e.code === 'F12' || e.code === 'F11' || (e.ctrlKey && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ')) || e.code === 'F5';
+	// Aircraft and submarine pitch and roll are on the numpad in the game (8/2/4/6, target select 7/9), which many keyboards lack. The numpad keys are bound to nothing else, so I/K (pitch), J/L (roll)
+	// and U/O (target left/right) press the same keys for the engine; the real numpad keeps working.
+	const FLY_ALIAS = { KeyI: 'Numpad8', KeyK: 'Numpad2', KeyJ: 'Numpad4', KeyL: 'Numpad6', KeyU: 'Numpad7', KeyO: 'Numpad9' };
+	const held = new Set();
+	gameKey = (code, down) => { const vk = VK[code]; if (vk) Atomics.store(keys, vk, down ? 0x80 : 0); };		// for the benchmark's driver (autoDrive)
+	const syncFlyAlias = () => { for (const [src, target] of Object.entries(FLY_ALIAS)) Atomics.store(keys, VK[target], held.has(src) || held.has(target) ? 0x80 : 0); };
+	addEventListener('keydown', (e) => {
+		if (passThrough(e)) return;
+		e.preventDefault();
+		const vk = VK[e.code];
+		if (!e.repeat) trace('keydown ' + e.code + ' vk=' + (vk || 'UNMAPPED') + ' hasFocus=' + document.hasFocus() + ' engineFocus=' + Atomics.load(w, FOCUS));
+		if (vk) Atomics.store(keys, vk, 0x80);
+		held.add(e.code); syncFlyAlias();
+		if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+			const head = Atomics.load(w, HEAD);
+			if (((head - Atomics.load(w, TAIL)) >>> 0) < 64) { U16[head & 63] = e.key.charCodeAt(0); Atomics.store(w, HEAD, (head + 1) | 0); }
+		} else if (e.code === 'Backspace' || e.code === 'Enter') {
+			const head = Atomics.load(w, HEAD);
+			if (((head - Atomics.load(w, TAIL)) >>> 0) < 64) { U16[head & 63] = e.code === 'Enter' ? 13 : 8; Atomics.store(w, HEAD, (head + 1) | 0); }
+		}
+	});
+	addEventListener('keyup', (e) => {
+		if (passThrough(e)) return;
+		e.preventDefault();
+		const vk = VK[e.code];
+		if (vk) Atomics.store(keys, vk, 0);
+		held.delete(e.code); syncFlyAlias();
+	});
+	const releaseAll = () => { held.clear(); for (let i = 0; i < 256; i++) Atomics.store(keys, i, 0); Atomics.store(w, BTN, 0); };
+	addEventListener('focus', () => { trace('window focus'); Atomics.store(w, FOCUS, 1); });
+	addEventListener('blur', () => { trace('window blur (all keys released)'); Atomics.store(w, FOCUS, 0); releaseAll(); });
+
+	const locked = () => document.pointerLockElement === canvas;
+	canvas.addEventListener('mousedown', (e) => {
+		if (!locked()) { canvas.requestPointerLock({ unadjustedMovement: true }).catch(() => canvas.requestPointerLock()); }
+		Atomics.or(w, BTN, 1 << [0, 2, 1, 3, 4][e.button]);
+		e.preventDefault();
+	});
+	addEventListener('mouseup', (e) => { Atomics.and(w, BTN, ~(1 << [0, 2, 1, 3, 4][e.button])); });
+	addEventListener('contextmenu', (e) => e.preventDefault());
+	document.addEventListener('pointerlockchange', () => { trace('pointer lock ' + (locked() ? 'on' : 'off')); Atomics.store(w, LOCKED, locked() ? 1 : 0); });
+	let sensRx = 0, sensRy = 0;
+	addEventListener('mousemove', (e) => {
+		const r = canvas.getBoundingClientRect();
+		if (locked()) {
+			// scaled by the sensitivity; the fractions carried over, so slow movements stay smooth
+			sensRx += e.movementX * mouseSens; sensRy += e.movementY * mouseSens;
+			const mx = Math.trunc(sensRx), my = Math.trunc(sensRy);
+			sensRx -= mx; sensRy -= my;
+			Atomics.add(w, DX, mx);
+			Atomics.add(w, DY, my);
+			const x = Math.max(0, Math.min(W - 1, Atomics.load(w, MX) + e.movementX));
+			const y = Math.max(0, Math.min(H - 1, Atomics.load(w, MY) + e.movementY));
+			Atomics.store(w, MX, x);
+			Atomics.store(w, MY, y);
+		} else {
+			const x = Math.max(0, Math.min(W - 1, Math.round((e.clientX - r.left) * W / r.width)));
+			const y = Math.max(0, Math.min(H - 1, Math.round((e.clientY - r.top) * H / r.height)));
+			Atomics.add(w, DX, x - Atomics.load(w, MX));
+			Atomics.add(w, DY, y - Atomics.load(w, MY));
+			Atomics.store(w, MX, x);
+			Atomics.store(w, MY, y);
+		}
+	});
+	// Notches from the real scroll distance: Chrome reports ~100 px per notch on Windows (pixel mode), 3 lines in line mode; fractions (trackpads, smooth
+	// scrolling) accumulate. The engine consumes one notch per frame (browser_input_wasm.cpp), so a long scroll keeps scrolling for a few frames.
+	let wheelAccum = 0;
+	addEventListener('wheel', (e) => {
+		e.preventDefault();
+		wheelAccum += -e.deltaY / (e.deltaMode === 0 ? 100 : e.deltaMode === 1 ? 3 : 1);
+		const n = Math.trunc(wheelAccum);
+		if (n) { wheelAccum -= n; Atomics.add(w, DZ, n); }
+	}, { passive: false });
+}
+
+// ---- setup: the player's game folder ---------------------------------------------------------------------------------------------------------------------------
+// The folder the player picks can be the mirror folder, playgta5.com inside it, or a folder above them: the game's root is the first folder (breadth first, a few
+// levels down) with data/manifest.json or b/<build>/game.wasm. Every manifest entry is looked up there and checked against its size; the engine is then given a
+// manifest of the files actually present, with their sizes on this disk (the io worker reads by the same entries). With the File System Access API (Chrome, Edge) the
+// folder is remembered (IndexedDB) and the next visit needs one click; elsewhere an <input webkitdirectory> lists the whole folder.
+const $ = (id) => document.getElementById(id);
+const setupEl = $('setup'), checksEl = $('checks'), statusEl = $('status'), statusHead = $('status-head');
+const chooseBtn = $('choose'), zipBtn = $('choose-zip'), resumeBtn = $('resume'), anywayBtn = $('start-anyway'), folderInput = $('folder-input'), zipInput = $('zip-input');
+const canPickDir = typeof showDirectoryPicker === 'function', canPickFile = typeof showOpenFilePicker === 'function';
+// The game comes as a .zip (the player's GTA5Webport.zip); picking a folder instead is still there with ?folder=1 (an extracted copy, tests)
+const folderMode = q.get('folder') === '1';
+if (folderMode) { chooseBtn.hidden = false; }
+const setPicking = (on) => { chooseBtn.disabled = zipBtn.disabled = resumeBtn.disabled = !on; };
+const fmtN = (n) => n.toLocaleString('en-US');
+const count = (n, one, many) => fmtN(n) + ' ' + (n === 1 ? one : many);
+const fmtBytes = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : n >= 1048576 ? (n / 1048576 | 0) + ' MB' : Math.ceil(n / 1024) + ' KB');
+const li = ([kind, text, why]) => {
+	const el = document.createElement('li');
+	el.className = kind;
+	el.append(text);
+	if (why) { const s = document.createElement('span'); s.className = 'why'; s.textContent = why; el.append(s); }
+	return el;
+};
+const showRows = (ul, rows) => ul.replaceChildren(...rows.map(li));
+class FolderError extends Error {}		// a problem with the folder itself: shown as it is, without a stack
+
+// Browser checks. Cross-origin isolation comes from coi-serviceworker.js: on a first visit it is not there yet, and the page reloads by itself in a moment.
+let env = { isolated: crossOriginIsolated, gpu: null, problems: [] };
+const GPU_FEATURES = ['texture-compression-bc', 'float32-filterable', 'depth32float-stencil8', 'rg11b10ufloat-renderable'];		// optional WebGPU features the renderer uses (wgpu_worker.js)
+async function checkBrowser() {
+	const rows = [];
+	env.problems = [];
+	setPicking(!busy && crossOriginIsolated);
+	if (crossOriginIsolated) rows.push(['ok', 'Cross-origin isolation (shared memory for the engine threads)']);
+	else if (location.protocol === 'file:') rows.push(['bad', 'Cross-origin isolation', 'This page cannot run from a file on your disk: open it from its web address (GitHub Pages), or run Launch-Local.cmd.']);
+	else if (!isSecureContext) rows.push(['bad', 'Cross-origin isolation', 'Open this page over https:// (or http://localhost): the browser only allows it there.']);
+	else if (!('serviceWorker' in navigator)) rows.push(['bad', 'Cross-origin isolation', 'Service workers are not available (a private window?). This page needs one to enable shared memory on GitHub Pages.']);
+	else if (!navigator.serviceWorker.controller && performance.now() < 8000) rows.push(['wait', 'Enabling cross-origin isolation…', 'The page reloads once by itself.']);
+	else rows.push(['bad', 'Cross-origin isolation', 'Reload the page. If this stays, the browser is blocking this page\'s service worker (check that cookies and site data are allowed for this site).']);
+	if (!crossOriginIsolated) env.problems.push('cross-origin isolation');
+	let adapter = null;
+	try { adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null; } catch (e) { adapter = null; }
+	env.gpu = !!adapter;
+	if (adapter) {
+		const info = adapter.info || {}, name = [info.vendor, info.architecture, info.description].filter(Boolean).join(' ');
+		const lacking = GPU_FEATURES.filter((f) => !adapter.features.has(f));
+		if (lacking.includes('texture-compression-bc')) {
+			rows.push(['bad', 'WebGPU' + (name ? ': ' + name : ''), 'This GPU cannot use the game\'s compressed textures (texture-compression-bc): most surfaces would not show.']);
+			env.problems.push('no compressed textures on this GPU');
+		} else if (lacking.length) rows.push(['ok', 'WebGPU' + (name ? ': ' + name : ''), 'It lacks ' + lacking.join(', ') + ': the game works around that, with slightly lower precision.']);
+		else rows.push(['ok', 'WebGPU' + (name ? ': ' + name : '')]);
+	}
+	else rows.push(['bad', 'WebGPU', navigator.gpu ? 'WebGPU is present but found no usable graphics adapter: update your graphics driver, or check chrome://gpu.' : 'Not available in this browser: use a recent Chrome or Edge on a desktop computer.']);
+	if (!adapter) env.problems.push('WebGPU');
+	const threads = typeof OffscreenCanvas !== 'undefined' && typeof Atomics.waitAsync === 'function' && typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function';
+	rows.push(threads ? ['ok', 'OffscreenCanvas and Atomics.waitAsync'] : ['bad', 'OffscreenCanvas and Atomics.waitAsync', 'Not available in this browser: use a recent Chrome or Edge.']);
+	if (!threads) env.problems.push('OffscreenCanvas / Atomics.waitAsync');
+	const mem = navigator.deviceMemory;
+	if (mem) rows.push(mem <= 4 ? ['warn', 'Memory: ' + mem + ' GB reported', 'The game starts in its low-memory profile. Close other tabs and programs.'] : ['ok', 'Memory: ' + (mem >= 8 ? '8 GB or more' : mem + ' GB') + ' reported']);
+	showRows(checksEl, rows);
+	if (!crossOriginIsolated && navigator.serviceWorker && !navigator.serviceWorker.controller && performance.now() < 8000) setTimeout(checkBrowser, 8000 - performance.now() + 100);
+}
+
+// The remembered folder or zip (File System Access API: a directory or file handle can be stored in IndexedDB; the browser asks again for permission to read it).
+const handleDb = () => new Promise((resolve, reject) => {
+	const r = indexedDB.open('gta5-game-folder', 1);
+	r.onupgradeneeded = () => r.result.createObjectStore('handles');
+	r.onsuccess = () => resolve(r.result);
+	r.onerror = () => reject(r.error);
+});
+async function rememberFolder(handle) {
+	try { const db = await handleDb(); db.transaction('handles', 'readwrite').objectStore('handles').put(handle, 'folder'); } catch (e) { /* not remembered: picked again next time */ }
+}
+async function forgetFolder() {
+	try { const db = await handleDb(); db.transaction('handles', 'readwrite').objectStore('handles').delete('folder'); } catch (e) {}
+}
+async function recallFolder() {
+	try {
+		const db = await handleDb();
+		return await new Promise((resolve) => { const r = db.transaction('handles').objectStore('handles').get('folder'); r.onsuccess = () => resolve(r.result || null); r.onerror = () => resolve(null); });
+	} catch (e) { return null; }
+}
+
+// ---- reading a folder: a directory handle (showDirectoryPicker, drag and drop) or a file list (<input webkitdirectory>), or a zip (see below) -> a source:
+// { where: path of the game's root in what was picked, build, data: Map path under data/ -> File, FileSystemFileHandle or ZipEntry, title: the same for the
+//   build's title/ folder, buildFile(path under the build folder) -> Promise<File | Blob | null>, shaderFiles: Map name -> File of the build's shaders folder
+//   (file lists only), shaderDir: its directory handle (handles only), partials: unfinished downloads (*.part) under data/ }
+const fileOf = async (x) => (x instanceof ZipEntry ? x.blob() : x && typeof x.getFile === 'function' ? x.getFile() : x || null);
+const dataFileOf = (x) => (x instanceof ZipEntry ? x.lazy() : fileOf(x));		// game data: what the io worker reads (see ZipEntry.lazy)
+const isZip = (name) => /\.zip$/i.test(name);
+async function children(dir) {		// the folders in dir, and its zips (a folder holding the zip of the mirror instead of the mirror)
+	const dirs = new Map(), zips = [];
+	for await (const [name, h] of dir.entries()) { if (h.kind === 'directory') dirs.set(name, h); else if (isZip(name)) zips.push(h); }
+	return { dirs, zips };
+}
+async function lookup(dir, path) {		// a file handle at path under dir, or null
+	try {
+		const parts = path.split('/');
+		for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+		return await dir.getFileHandle(parts[parts.length - 1]);
+	} catch (e) { return null; }
+}
+async function walk(dir, prefix, out, onCount) {		// every file under dir: out.set(path, handle)
+	const dirs = [];
+	for await (const [name, h] of dir.entries()) {
+		if (h.kind === 'directory') dirs.push([name, h]);
+		else out.set(prefix + name, h);
+	}
+	if (onCount) onCount(out.size);
+	await Promise.all(dirs.map(([name, h]) => walk(h, prefix + name + '/', out, onCount)));
+}
+const builds = (names) => [...names].sort((a, b) => (b === BUILD) - (a === BUILD));		// this page's build first
+function notFound(name, zip) {
+	const n = name.toLowerCase();
+	if (zip) return new FolderError('“' + name + '” does not contain the game files: no playgta5.com folder (with “b” and “data”) inside it.');
+	if (n === 'data' || n === 'b' || /^[0-9a-f]{10}$/.test(n) || n === 'title' || n === 'shaders') return new FolderError('That is the “' + name + '” folder inside the game folder. Pick the folder above it: “playgta5.com”, or the “mirror” folder that contains it.');
+	return new FolderError('No game files found in “' + name + '”. Pick the folder named “mirror” (it contains “playgta5.com”, which holds the folders “b” and “data”), or a .zip of it.');
+}
+// No game folder in what was picked, but zips: the biggest one that holds the game.
+async function readZips(zipFiles, top, progress) {
+	let firstError = null;
+	for (const zip of zipFiles.sort((a, b) => b.size - a.size).slice(0, 5)) {
+		try { const src = await readZip(zip, progress); src.where = top + '/' + src.where; return src; }
+		catch (e) { firstError = firstError || e; }
+	}
+	throw zipFiles.length === 1 && firstError ? firstError : notFound(top);
+}
+async function readHandle(top, progress) {
+	progress('Looking for the game files in “' + top.name + '”…');
+	// breadth first, at most a few levels down and a few hundred folders: a big folder picked by mistake is not walked to the end
+	const queue = [{ dir: top, path: '' }], zips = [];
+	let root = null;
+	for (let visited = 0; queue.length && visited < 300 && !root; visited++) {
+		const { dir, path } = queue.shift();
+		const kids = await children(dir);
+		if (path.split('/').length < 4) zips.push(...kids.zips);
+		let build = null;
+		if (kids.dirs.has('b')) {
+			const bs = (await children(kids.dirs.get('b'))).dirs;
+			for (const name of builds(bs.keys())) { const wasm = await lookup(bs.get(name), 'game.wasm'); if (wasm) { build = { name, dir: bs.get(name), wasm }; break; } }
+		}
+		const manifest = kids.dirs.has('data') ? await lookup(kids.dirs.get('data'), 'manifest.json') : null;
+		if (build || manifest) root = { path, dataDir: kids.dirs.get('data') || null, build };
+		else if (path.split('/').length < 5) for (const [name, h] of kids.dirs) queue.push({ dir: h, path: path + name + '/' });
+	}
+	if (!root) {
+		if (!zips.length) throw notFound(top.name);
+		return readZips(await Promise.all(zips.map((h) => h.getFile())), top.name, progress);
+	}
+	const data = new Map(), title = new Map();
+	if (root.dataDir) await walk(root.dataDir, '', data, (n) => progress('Listing the game data: ' + fmtN(n) + ' files'));
+	const bd = root.build && root.build.dir;
+	if (bd) { try { await walk(await bd.getDirectoryHandle('title'), '', title); } catch (e) { /* no title art */ } }
+	let shaderDir = null;
+	if (bd) { try { shaderDir = await bd.getDirectoryHandle('shaders'); } catch (e) { /* no shaders */ } }
+	const partials = [...data.keys()].filter((p) => p.endsWith('.part')).length;
+	return {
+		where: (top.name + '/' + root.path).replace(/\/$/, ''), build: root.build && root.build.name, data, title, partials, shaderDir, shaderFiles: null,
+		buildFile: async (p) => (bd ? fileOf(await lookup(bd, p)) : null),
+	};
+}
+// A flat list of paths (a folder's file list, or a zip's directory): the shallowest folder with data/manifest.json or b/<build>/game.wasm is the game's root.
+function readPaths(top, all) {
+	let root = null;
+	for (const p of all.keys()) {
+		const m = /^(|.*\/)data\/manifest\.json$/.exec(p) || /^(|.*\/)b\/[^/]+\/game\.wasm$/.exec(p);
+		if (m && (root === null || m[1].split('/').length < root.split('/').length)) root = m[1];
+	}
+	if (root === null) return null;
+	const names = new Set();
+	for (const p of all.keys()) { const m = /^b\/([^/]+)\/game\.wasm$/.exec(p.slice(root.length)); if (p.startsWith(root) && m) names.add(m[1]); }
+	const build = builds(names)[0] || null;
+	const data = new Map(), title = new Map(), shaderFiles = new Map(), inBuild = new Map();
+	const dp = root + 'data/', bp = root + 'b/' + build + '/';
+	for (const [p, f] of all) {
+		if (p.startsWith(dp)) data.set(p.slice(dp.length), f);
+		else if (build && p.startsWith(bp)) {
+			const r = p.slice(bp.length);
+			inBuild.set(r, f);
+			if (r.startsWith('title/')) title.set(r.slice(6), f);
+			else if (f instanceof File && r.startsWith('shaders/') && !r.slice(8).includes('/')) shaderFiles.set(r.slice(8), f);		// the GPU worker's fallback for single shaders (folders only)
+		}
+	}
+	const partials = [...data.keys()].filter((p) => p.endsWith('.part')).length;
+	return { where: (top + '/' + root).replace(/\/$/, ''), build, data, title, partials, shaderDir: null, shaderFiles, buildFile: async (p) => fileOf(inBuild.get(p) || null) };
+}
+async function readFileList(list, progress) {
+	const all = new Map();
+	let top = '';
+	for (const f of list) {
+		const rel = f.webkitRelativePath || f.name, i = rel.indexOf('/');
+		if (!top && i > 0) top = rel.slice(0, i);
+		all.set(i > 0 ? rel.slice(i + 1) : rel, f);
+	}
+	const src = readPaths(top || 'this folder', all);
+	if (src) return src;
+	const zips = [...all].filter(([p]) => isZip(p) && p.split('/').length <= 3).map(([, f]) => f);
+	if (!zips.length) throw notFound(top || 'this folder');
+	return readZips(zips, top || 'this folder', progress);
+}
+
+// ---- reading a zip of the mirror in place, without extracting it ----------------------------------------------------------------------------------------------
+// Such as the portable bundle (build_portable_zip.py: playgta5-offline/mirror/playgta5.com/..., ZIP64, files stored uncompressed). Only the zip's directory is read
+// up front (its last few MB). A stored file is then a slice of the zip (Blob.slice: no copy; read in place like a file on the disk). A compressed (deflated) file
+// cannot be read from the middle: one of at most INFLATE_MAX is unpacked whole when it is first used (in memory: the io worker for the game data, this page for
+// the engine, shaders and title art); bigger ones (57 of the game's data files are over 64 MB) need the zip extracted, or made without compression.
+const INFLATE_MAX = 64 * 1048576, BUILD_INFLATE_MAX = 256 * 1048576;
+const CP437 = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ';		// names without the UTF-8 flag
+const u64 = (dv, o) => dv.getUint32(o, true) + dv.getUint32(o + 4, true) * 4294967296;
+class ZipEntry {
+	constructor(zip, e) { Object.assign(this, e); this.zip = zip; this.startP = null; }
+	get readable() { return !this.encrypted && (this.method === 0 || this.method === 8); }		// stored or deflated, no password
+	start() {		// where its bytes begin: after its local header, whose name and extra fields need not be as long as in the directory
+		return this.startP || (this.startP = this.zip.slice(this.offset, this.offset + 30).arrayBuffer().then((b) => {
+			const dv = new DataView(b);
+			if (b.byteLength < 30 || dv.getUint32(0, true) !== 0x04034b50) throw new FolderError('The zip is damaged: ' + this.name + ' is not where its directory says.');
+			return this.offset + 30 + dv.getUint16(26, true) + dv.getUint16(28, true);
+		}));
+	}
+	// What the io worker reads: a slice of the zip (stored), { deflated: the compressed bytes, size } (unpacked there when first used), or null (cannot be read in place).
+	async lazy() {
+		if (!this.readable || (this.method === 8 && this.size > INFLATE_MAX)) return null;
+		const s = await this.start();
+		if (this.method === 0 || !this.size) return this.zip.slice(s, s + this.size);
+		return { deflated: this.zip.slice(s, s + this.compSize), size: this.size };
+	}
+	async blob() {		// the whole file, unpacked if need be (this page, loader.js and the GPU worker use it as a File)
+		if (!this.readable) throw new FolderError(this.name + ' in the zip is ' + (this.encrypted ? 'password-protected' : 'packed with a method this page cannot read') + '.');
+		const s = await this.start();
+		if (this.method === 0 || !this.size) return this.zip.slice(s, s + this.size);
+		if (this.size > BUILD_INFLATE_MAX) throw new FolderError(this.name + ' is compressed in the zip and too big to unpack here.');
+		let out;
+		try { out = await new Response(this.zip.slice(s, s + this.compSize).stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob(); }
+		catch (e) { throw new FolderError('The zip is damaged: ' + this.name + ' cannot be unpacked.'); }
+		if (out.size !== this.size) throw new FolderError('The zip is damaged: ' + this.name + ' unpacks to ' + fmtN(out.size) + ' bytes instead of ' + fmtN(this.size) + '.');
+		return out;
+	}
+}
+// The zip's central directory -> [{ name, method, compSize, size, offset (of the local header), encrypted }]. ZIP64 (over 4 GB or 65,535 files) and data in front
+// of the zip (offsets are then counted from where the zip starts) are handled like Python's zipfile does.
+async function readZipDirectory(zip) {
+	const damaged = (what) => new FolderError('“' + zip.name + '” is damaged or incomplete (' + what + '). Did the download or copy finish?');
+	const tailLen = Math.min(zip.size, 22 + 65535 + 20 + 56), tailAt = zip.size - tailLen;
+	const tail = new DataView(await zip.slice(tailAt).arrayBuffer());
+	let eocd = -1;
+	for (let i = tailLen - 22; i >= 0; i--) {		// the end record: the last signature, or the one whose comment ends the file (a signature inside a comment)
+		if (tail.getUint32(i, true) !== 0x06054b50) continue;
+		if (eocd < 0) eocd = i;
+		if (i + 22 + tail.getUint16(i + 20, true) === tailLen) { eocd = i; break; }
+	}
+	if (eocd < 0) throw new FolderError('“' + zip.name + '” is not a zip file, or it is incomplete. Did the download or copy finish?');
+	let cdSize = tail.getUint32(eocd + 12, true), cdOffset = tail.getUint32(eocd + 16, true), cdEnd = tailAt + eocd;
+	const saturated = tail.getUint16(eocd + 10, true) === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff, loc = eocd - 20;
+	if (loc >= 0 && tail.getUint32(loc, true) === 0x07064b50) {
+		// ZIP64 (whenever its locator is there, as Python's zipfile reads it): the real values are in the ZIP64 end record, right before the locator
+		let rec = loc >= 56 && tail.getUint32(loc - 56, true) === 0x06064b50 ? new DataView(tail.buffer, loc - 56, 56) : null;
+		cdEnd = tailAt + loc - 56;
+		if (!rec) {		// a ZIP64 end record with extra data: where the locator says
+			const at = u64(tail, loc + 8);
+			rec = new DataView(await zip.slice(at, at + 56).arrayBuffer());
+			if (rec.byteLength < 56 || rec.getUint32(0, true) !== 0x06064b50) throw damaged('no ZIP64 end record');
+			cdEnd = at;
+		}
+		cdSize = u64(rec, 40); cdOffset = u64(rec, 48);
+	} else if (saturated) throw damaged('no ZIP64 locator');
+	const cdStart = cdEnd - cdSize, shift = cdStart - cdOffset;
+	if (cdStart < 0 || shift < 0) throw damaged('its file list is out of place');
+	const cd = new DataView(await zip.slice(cdStart, cdEnd).arrayBuffer()), utf8 = new TextDecoder();
+	const entries = [];
+	for (let p = 0; p + 4 <= cd.byteLength && cd.getUint32(p, true) === 0x02014b50;) {
+		if (p + 46 > cd.byteLength) throw damaged('its file list is cut short');
+		const flags = cd.getUint16(p + 8, true), method = cd.getUint16(p + 10, true);
+		let compSize = cd.getUint32(p + 20, true), size = cd.getUint32(p + 24, true), offset = cd.getUint32(p + 42, true);
+		const nameLen = cd.getUint16(p + 28, true), extraLen = cd.getUint16(p + 30, true), commentLen = cd.getUint16(p + 32, true);
+		if (p + 46 + nameLen + extraLen > cd.byteLength) throw damaged('its file list is cut short');
+		for (let q = p + 46 + nameLen, qe = q + extraLen; q + 4 <= qe;) {
+			const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true), fe = Math.min(qe, q + 4 + len);
+			if (id === 1) {		// ZIP64 extended information: the 64-bit value of each field set to 0xFFFFFFFF, in this order
+				let r = q + 4;
+				if (size === 0xffffffff && r + 8 <= fe) { size = u64(cd, r); r += 8; }
+				if (compSize === 0xffffffff && r + 8 <= fe) { compSize = u64(cd, r); r += 8; }
+				if (offset === 0xffffffff && r + 8 <= fe) { offset = u64(cd, r); r += 8; }
+			}
+			q += 4 + len;
+		}
+		const nb = new Uint8Array(cd.buffer, p + 46, nameLen);
+		const name = (flags & 0x800 ? utf8.decode(nb) : Array.from(nb, (c) => (c < 128 ? String.fromCharCode(c) : CP437[c - 128])).join('')).replace(/\\/g, '/');
+		entries.push({ name, method, compSize, size, offset: offset + shift, encrypted: !!(flags & 1) });
+		p += 46 + nameLen + extraLen + commentLen;
+	}
+	if (!entries.length) throw damaged('no files listed');
+	return entries;
+}
+async function readZip(zip, progress) {
+	progress('Reading the zip “' + zip.name + '”…');
+	const all = new Map();
+	for (const e of await readZipDirectory(zip)) if (!e.name.endsWith('/')) all.set(e.name.replace(/^\/+/, ''), new ZipEntry(zip, e));
+	const src = readPaths(zip.name, all);
+	if (!src) throw notFound(zip.name, true);
+	return src;
+}
+
+// ---- checking the folder against the manifest, and what the engine is given ---------------------------------------------------------------------------------------
+async function prepareFolder(src, progress) {
+	const rows = [], problems = [], notes = [];
+	if (!src.build) throw new FolderError('Found game data in “' + src.where + '” but no engine: the folder b/' + BUILD + '/ with game.wasm is missing next to “data”.');
+	const wasm = await src.buildFile('game.wasm');
+	// the data manifest: the folder's, or this site's copy of build 8b0b5899ed's when the folder has none
+	let manifestText, manifestFrom = 'your folder';
+	const mf = await fileOf(src.data.get('manifest.json'));
+	if (mf) manifestText = await mf.text();
+	else { const r = await fetch(BASE + '/data-manifest.json'); if (!r.ok) throw new FolderError('The folder has no data/manifest.json.'); manifestText = await r.text(); manifestFrom = 'this site (your folder has none)'; }
+	let manifest;
+	try { manifest = JSON.parse(manifestText); if (!Array.isArray(manifest.files)) throw new Error('no file list'); }
+	catch (e) { throw new FolderError('data/manifest.json in your folder is not readable (' + e.message + '): the copy may be damaged.'); }
+	// every manifest entry: its File (case-insensitive fallback: a copy made on another file system), 32 handles at a time
+	const lower = new Map();
+	for (const k of src.data.keys()) lower.set(k.toLowerCase(), k);
+	const entries = manifest.files, found = new Array(entries.length).fill(null), stuck = [];		// stuck: in the zip, but not readable in place (ZipEntry.lazy)
+	let next = 0, checked = 0;
+	const lane = async () => {
+		while (next < entries.length) {
+			const i = next++, p = entries[i][0];
+			const x = src.data.get(p) || src.data.get(lower.get(p.toLowerCase()));
+			if (x) { try { found[i] = await dataFileOf(x); } catch (e) { if (e instanceof FolderError) throw e; found[i] = null; } }
+			if (x instanceof ZipEntry && !found[i]) stuck[i] = x;
+			if (++checked % 250 === 0) progress('Checking the game data: ' + fmtN(checked) + ' of ' + fmtN(entries.length) + ' files');
+		}
+	};
+	await Promise.all(Array.from({ length: 32 }, lane));
+	const eff = { ...manifest, files: [] }, files = [], missing = [], short = [], compressed = [], unreadable = [];
+	let bytes = 0, expected = 0;
+	entries.forEach((e, i) => {
+		expected += e[1];
+		const f = found[i];
+		if (stuck[i]) { (stuck[i].readable ? compressed : unreadable).push(stuck[i]); return; }
+		if (!f) { missing.push(e[0]); return; }
+		if (f.size < e[1]) short.push(e[0]);		// smaller than the manifest says: most likely an unfinished copy or download
+		eff.files.push([e[0], f.size, ...e.slice(2)]);
+		files.push(f);
+		bytes += f.size;
+	});
+	rows.push(['ok', 'Found the game in “' + src.where + '” (build ' + src.build + ')']);
+	if (missing.length) {
+		const why = 'Missing: ' + missing.slice(0, 4).join(', ') + (missing.length > 4 ? ' and ' + fmtN(missing.length - 4) + ' more' : '') + '.' + (src.partials ? ' The folder has ' + count(src.partials, 'unfinished “.part” download', 'unfinished “.part” downloads') + '.' : '') + ' The game can stop or misbehave when it needs one of them.';
+		rows.push(['warn', 'Game data: ' + fmtN(files.length) + ' of ' + fmtN(entries.length) + ' files (' + fmtBytes(bytes) + ' of ' + fmtBytes(expected) + ')', why]);
+		problems.push(count(missing.length, 'game data file is', 'game data files are') + ' missing');
+	} else if (compressed.length || unreadable.length) rows.push(['warn', 'Game data: ' + fmtN(files.length) + ' of ' + fmtN(entries.length) + ' files readable (' + fmtBytes(bytes) + ' of ' + fmtBytes(expected) + ')']);
+	else rows.push(['ok', 'Game data: ' + fmtN(files.length) + ' files, ' + fmtBytes(bytes)]);
+	if (short.length) {
+		rows.push(['warn', count(short.length, 'game data file is', 'game data files are') + ' smaller than expected', 'For example ' + short.slice(0, 3).join(', ') + '. They look incomplete: copy them again.']);
+		problems.push(count(short.length, 'file looks', 'files look') + ' incomplete');
+	}
+	if (compressed.length || unreadable.length) {
+		// Big files compressed inside the zip: the game reads small pieces from the middle of them, which a compressed file cannot give
+		const chromeOS = /\bCrOS\b/.test(navigator.userAgent);
+		const fix = chromeOS ? 'On a Chromebook: open the zip in the Files app (it opens like a folder), then choose the “mirror” folder inside it with “Choose your mirror folder”. Or extract the zip, or make it without compression.'
+			: 'Extract the zip (right-click it, Extract All) and choose the extracted folder, or make the zip without compression (7-Zip: compression level “Store”).';
+		if (compressed.length) {
+			rows.push(['warn', count(compressed.length, 'big game file is', 'big game files are') + ' compressed inside the zip (' + fmtBytes(compressed.reduce((a, e) => a + e.size, 0)) + ')', 'The game cannot read files over ' + (INFLATE_MAX / 1048576) + ' MB from a compressed zip. ' + fix]);
+			problems.push(count(compressed.length, 'big file is', 'big files are') + ' compressed in the zip');
+		}
+		if (unreadable.length) {
+			rows.push(['warn', count(unreadable.length, 'game file in the zip uses', 'game files in the zip use') + ' a password or a compression method this page cannot read', fix]);
+			problems.push(count(unreadable.length, 'file is', 'files are') + ' unreadable in the zip');
+		}
+	} else {
+		const zipped = files.filter((f) => f.deflated).length;		// small files compressed in a zip (ZipEntry.lazy)
+		if (zipped) notes.push(['info', count(zipped, 'game file is', 'game files are') + ' compressed in the zip: unpacked in memory when the game needs them']);
+	}
+	if (manifestFrom !== 'your folder') notes.push(['info', 'Data manifest taken from ' + manifestFrom]);
+	// the engine
+	if (!wasm) throw new FolderError('No game.wasm in b/' + src.build + '/ of “' + src.where + '”.');
+	if (src.build !== BUILD) {
+		rows.push(['warn', 'Engine: game.wasm of build ' + src.build, 'This page runs build ' + BUILD + ': the engine of another build may not start with it.']);
+		problems.push('the engine is from build ' + src.build + ', not ' + BUILD);
+	} else if (wasm.size !== WASM_BYTES) {
+		rows.push(['warn', 'Engine: game.wasm is ' + fmtN(wasm.size) + ' bytes', 'Build ' + BUILD + '’s game.wasm is ' + fmtN(WASM_BYTES) + ' bytes: this one looks incomplete or changed.']);
+		problems.push('game.wasm has an unexpected size');
+	} else rows.push(['ok', 'Engine: game.wasm, ' + fmtBytes(wasm.size)]);
+	// the shaders: index (the folder's, or this site's copy), pipeline seeds and the packs it lists
+	const shaders = new Map(src.shaderFiles || []);
+	let index = await src.buildFile('shaders/index.json');
+	if (!index) {
+		const r = await fetch(BASE + '/shader-index.json');
+		if (r.ok) { index = new File([await r.text()], 'index.json', { type: 'application/json' }); notes.push(['info', 'Shader index taken from this site (your folder has none)']); }
+	}
+	let shaderIndex = null;
+	try { shaderIndex = index && JSON.parse(await index.text()); } catch (e) { shaderIndex = null; }
+	if (!shaderIndex) throw new FolderError('No readable shaders/index.json in b/' + src.build + '/.');
+	shaders.set('index.json', index);
+	for (const name of ['pipelines.json', 'pipelines_low.json']) { const f = shaders.get(name) || await src.buildFile('shaders/' + name); if (f) shaders.set(name, f); }
+	const packs = shaderIndex._packs || [];
+	let packsBad = 0;
+	for (const pk of packs) {
+		const f = shaders.get(pk.file) || await src.buildFile('shaders/' + pk.file);
+		if (f) shaders.set(pk.file, f);
+		if (!f || f.size !== pk.bytes) packsBad++;
+	}
+	if (packsBad) {
+		rows.push(['warn', 'Shaders: ' + fmtN(packs.length - packsBad) + ' of ' + count(packs.length, 'pack', 'packs'), 'Missing or incomplete shader packs: parts of the world will not draw.']);
+		problems.push(count(packsBad, 'shader pack is', 'shader packs are') + ' missing or incomplete');
+	} else rows.push(['ok', 'Shaders: ' + count(packs.length, 'pack', 'packs')]);
+	// title screen art, its font and spinner, and the sound worklet: optional (the loading screen stays black, the game silent)
+	const art = new Map();
+	for (const [name, x] of src.title) { try { const f = await fileOf(x); if (f) art.set(name, URL.createObjectURL(f)); } catch (e) { /* skipped */ } }
+	const worklet = await src.buildFile('audio-worklet.js');
+	if (worklet) rows.push(['ok', 'Sound' + (art.size ? ' and title screen art' : '')]);
+	else { rows.push(['warn', 'No sound', 'audio-worklet.js is missing from b/' + src.build + '/: the game will be silent.']); }
+	if (!art.size) notes.push(['info', 'No title screen art in b/' + src.build + '/title/: the loading screen stays black']);
+	const local = { wasm, manifestText: JSON.stringify(eff), manifest: eff, files, shaders, shaderDir: src.shaderDir };
+	return { rows: rows.concat(notes), problems, local, art, workletUrl: worklet ? URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })) : null };
+}
+
+// ---- the flow: pick -> read -> check -> start (at once when nothing is wrong; otherwise after "Start anyway") ------------------------------------------------
+let busy = false, prepared = null;
+function progress(text) { statusHead.textContent = text; }
+async function useFolder(read) {
+	if (busy || gameStarted) return;
+	busy = true;
+	prepared = null;
+	setPicking(false);
+	anywayBtn.hidden = true;
+	statusEl.replaceChildren();
+	try {
+		const src = await read(progress);
+		const prep = await prepareFolder(src, progress);
+		await browserChecked;
+		showRows(statusEl, prep.rows);
+		const blockers = prep.problems.concat(env.problems.filter((p) => p !== 'cross-origin isolation'));
+		if (!crossOriginIsolated) progress('The game cannot start without cross-origin isolation (see above).');
+		else if (!blockers.length) { progress('Starting…'); startGame(prep); return; }
+		else { progress('Some things are not right (' + blockers.join('; ') + '). The game may not work, but you can try.'); prepared = prep; anywayBtn.hidden = false; }
+	} catch (e) {
+		progress('');
+		showRows(statusEl, [['bad', e instanceof FolderError ? e.message : 'Could not read the folder: ' + (e && e.message || e)]]);
+		if (!(e instanceof FolderError)) console.error(e);
+	} finally {
+		busy = false;
+		if (!gameStarted) { setPicking(crossOriginIsolated); chooseBtn.textContent = 'Choose another folder'; zipBtn.textContent = 'Choose another .zip'; }
+	}
+}
+function startGame(prep) {
+	if (gameStarted || !crossOriginIsolated) return;
+	gameStarted = true;
+	titleArt = (name) => prep.art.get(name) || null;
+	audioWorkletUrl = prep.workletUrl;
+	const logo = titleArt('logo.png'), spinner = titleArt('spinner.png'), font = titleArt('chalet.woff');
+	if (logo) $('ls-logo').src = logo;
+	if (spinner) document.documentElement.style.setProperty('--ls-spinner', 'url(' + spinner + ')');
+	else document.documentElement.classList.add('no-spinner-art');
+	if (font) { const face = new FontFace('Chalet', 'url(' + font + ') format("woff")'); document.fonts.add(face); face.load().catch(() => {}); }
+	// Saves live in this site's IndexedDB: ask the browser to keep it when the disk fills up (on a Chromebook holding a 20 GB zip, best-effort storage can be cleared)
+	if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then((ok) => console.log('[page] persistent storage for saves: ' + (ok ? 'granted' : 'not granted')), () => {});
+	setupEl.remove();
+	$('loading').hidden = false;
+	startTitle();
+	startProgress();
+	// the game's own settings file first (EFFECTS_OFF): the engine reads it at its start
+	tuneGameSettings(QUALITY[isLowMemory() ? 'fast' : quality].effectsOff).then((note) => {
+		console.log('[page] game settings: ' + note); postLog('[page] game settings: ' + note);
+		if (/^turned off/.test(note)) toast('Turned off the game\'s ambient occlusion, depth of field, motion blur and anti-aliasing');
+		else if (/^no settings file/.test(note)) toast('Effects turn off from the next start (the game writes its settings first)');
+	}).finally(() => startEngine(prep.local));
+}
+anywayBtn.onclick = () => { if (prepared) startGame(prepared); };
+chooseBtn.onclick = async () => {
+	if (busy) return;
+	if (!canPickDir) { folderInput.value = ''; folderInput.click(); return; }
+	let dir;
+	try { dir = await showDirectoryPicker({ id: 'gta5-game-folder', mode: 'read' }); }
+	catch (e) { if (e.name !== 'AbortError') showRows(statusEl, [['bad', 'Could not open the folder: ' + e.message]]); return; }
+	rememberFolder(dir);
+	useFolder((p) => readHandle(dir, p));
+};
+folderInput.onchange = () => { const list = folderInput.files; if (list && list.length) useFolder(async (p) => { p('Reading the folder list…'); return readFileList(list, p); }); };
+zipBtn.onclick = async () => {
+	if (busy) return;
+	if (!canPickFile) { zipInput.value = ''; zipInput.click(); return; }
+	let h;
+	try { [h] = await showOpenFilePicker({ id: 'gta5-game-zip', types: [{ description: 'Zip archive', accept: { 'application/zip': ['.zip'] } }] }); }
+	catch (e) { if (e.name !== 'AbortError') showRows(statusEl, [['bad', 'Could not open the file: ' + e.message]]); return; }
+	rememberFolder(h);
+	useFolder(async (p) => readZip(await h.getFile(), p));
+};
+zipInput.onchange = () => { const f = zipInput.files && zipInput.files[0]; if (f) useFolder((p) => readZip(f, p)); };
+// Dragging the folder or the zip onto the page (Chrome, Edge: as a handle, remembered like a picked one; elsewhere a dropped zip still works, not remembered).
+addEventListener('dragover', (e) => { e.preventDefault(); if (!gameStarted) setupEl.classList.add('dragging'); });
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) setupEl.classList.remove('dragging'); });
+addEventListener('drop', (e) => {
+	e.preventDefault();
+	setupEl.classList.remove('dragging');
+	if (gameStarted || busy || !crossOriginIsolated) return;
+	const item = [...e.dataTransfer.items].find((it) => it.kind === 'file');
+	if (!item) return;
+	const file = item.getAsFile(), handle = typeof item.getAsFileSystemHandle === 'function' ? item.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null);		// both now: the drop's data goes away after the event
+	handle.then((h) => {
+		if (h && h.kind === 'directory') { rememberFolder(h); useFolder((p) => readHandle(h, p)); }
+		else if (h && h.kind === 'file' && isZip(h.name)) { rememberFolder(h); useFolder(async (p) => readZip(await h.getFile(), p)); }
+		else if (file && isZip(file.name)) useFolder((p) => readZip(file, p));
+		else showRows(statusEl, [['warn', h || (file && file.size) ? 'Drop the “mirror” folder, or a .zip of it.' : 'This browser cannot take a dropped folder: use the buttons instead.']]);
+	});
+});
+// A folder remembered from an earlier visit: one click (the browser may ask again for permission to read it).
+if (canPickDir) recallFolder().then((saved) => {
+	if (!saved || gameStarted) return;
+	resumeBtn.textContent = 'Continue with “' + saved.name + '”';
+	resumeBtn.hidden = false;
+	chooseBtn.textContent = 'Choose another folder';
+	zipBtn.textContent = 'Choose another .zip';
+	chooseBtn.classList.remove('primary'); zipBtn.classList.remove('primary');
+	resumeBtn.onclick = async () => {
+		if (busy) return;
+		let state = 'denied';
+		try { state = await saved.queryPermission({ mode: 'read' }); if (state !== 'granted') state = await saved.requestPermission({ mode: 'read' }); } catch (e) { state = 'denied'; }
+		if (state !== 'granted') { showRows(statusEl, [['warn', 'Reading “' + saved.name + '” was not allowed. Allow it, or choose the folder again.']]); return; }
+		useFolder(async (p) => {
+			try { return saved.kind === 'file' ? await readZip(await saved.getFile(), p) : await readHandle(saved, p); }
+			catch (e) { if (e && e.name === 'NotFoundError') { forgetFolder(); resumeBtn.hidden = true; (folderMode ? chooseBtn : zipBtn).classList.add('primary'); throw new FolderError('“' + saved.name + '” is not there any more (moved or deleted?): choose it again.'); } throw e; }
+		});
+	};
+});
+if (folderMode && !canPickDir) $('pick-hint').append(' With a folder, your browser lists the whole folder first, which can take a moment.');
+{		// the graphics preset choice (QUALITY above), remembered for the next visit
+	const sel = $('quality'), about = $('quality-about');
+	for (const [k, v] of Object.entries(QUALITY)) sel.append(new Option(v.label + (k === QUALITY_DEFAULT ? ' (recommended for this device)' : ''), k));
+	const lowMem = q.get('low') === '1' || (q.get('low') !== '0' && navigator.deviceMemory && navigator.deviceMemory <= 4);
+	const show = () => { about.textContent = QUALITY[sel.value].about + (lowMem && sel.value !== 'fast' ? ' This device reports little memory: the game uses Fast settings anyway.' : ''); };
+	sel.value = quality;
+	show();
+	sel.onchange = () => { quality = sel.value; show(); try { localStorage.setItem('gta5-quality', quality); } catch (e) { /* not remembered */ } };
+	// the frame rate choice: remembered; until one is made, Steady 20 on the low presets and no cap on Full
+	// the mouse sensitivity: remembered; 2x until chosen
+	const sensSel = document.getElementById('sens');
+	if (sensSel) {
+		let saved = null; try { saved = localStorage.getItem('gta5-sens'); } catch (e) { /* none */ }
+		sensSel.value = q.get('sens') || (saved !== null && [...sensSel.options].some((o) => o.value === saved) ? saved : '2');
+		mouseSens = +sensSel.value || 2;
+		sensSel.onchange = () => { mouseSens = +sensSel.value || 2; try { localStorage.setItem('gta5-sens', sensSel.value); } catch (e) { /* not remembered */ } };
+	}
+	const capSel = document.getElementById('fpscap');
+	if (capSel) {
+		let saved = null; try { saved = localStorage.getItem('gta5-fpscap'); } catch (e) { /* none */ }
+		capSel.value = saved !== null && [...capSel.options].some((o) => o.value === saved) ? saved : (quality === 'full' ? '0' : '20');
+		capSel.onchange = () => { try { localStorage.setItem('gta5-fpscap', capSel.value); } catch (e) { /* not remembered */ } };
+	}
+}
+const browserChecked = checkBrowser();
+</script>
+</body>
+</html>
