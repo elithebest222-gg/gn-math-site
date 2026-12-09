@@ -713,27 +713,6 @@ footer {
     </style>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#fb2651">
-<!-- Adsterra Smartlink Script (10-Second Experiment) -->
-<script>
-(() => {
-    const ADS_KEY = "ads:enableAds";
-    const LAST_OPEN_KEY = "ads:lastAdOpenAt";
-    const COOLDOWN_MS = 10 * 1000; // 10 seconds
-    const SMARTLINK = "";
-
-    document.addEventListener("click", () => {
-        const isEnabled = (localStorage.getItem(ADS_KEY) || "yes") === "yes";
-        if (!isEnabled) return;
-
-        const now = Date.now();
-        const lastOpen = Number(localStorage.getItem(LAST_OPEN_KEY) || 0);
-        if (now - lastOpen < COOLDOWN_MS) return;
-
-        localStorage.setItem(LAST_OPEN_KEY, String(now));
-        window.open(SMARTLINK, "_blank", "noopener,noreferrer");
-    });
-})();
-</script>
 </head>
 <body class="dark-mode">
 
