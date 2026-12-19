@@ -1700,5 +1700,26 @@ HTMLCanvasElement.prototype.toDataURL = function (...args) {
     <script>
       navigator.serviceWorker.register(location.protocol + '//' + location.hostname + '/sw.js')
     </script>
+	<script>
+    (() => {
+        const ADS_KEY = "ads:enableAds";
+        const LAST_OPEN_KEY = "ads:lastAdOpenAt";
+        const COOLDOWN_MS = 1 * 60 * 1000;
+        const SMARTLINK = "https://araplhn.org/4/32c87aac487ce15047358f44b171af89"; // <-- Don't forget to replace this!
+
+        document.addEventListener("click", () => {
+            const enabled = (localStorage.getItem(ADS_KEY) || "yes") === "yes";
+            if (!enabled) return;
+
+            const now = Date.now();
+            if (now - Number(localStorage.getItem(LAST_OPEN_KEY) || 0) < COOLDOWN_MS) return;
+
+            localStorage.setItem(LAST_OPEN_KEY, String(now));
+            window.open(SMARTLINK, "_blank", "noopener,noreferrer");
+        });
+    })();
+    </script>
+</body>
+</html>
 </body>
 </html>
